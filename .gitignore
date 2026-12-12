@@ -27,6 +27,7 @@ scratch/
 *.log
 chroma_db/
 backend/chroma_db/
+backend/telemetry_*.json
 
 # Frontend (for Phase 4)
 node_modules/
