@@ -5,6 +5,7 @@ from typing import List, Dict, Any, Optional
 
 import chromadb
 from app.rag.knowledge_base import CWE_KNOWLEDGE_DOCS
+from app.observability import tracer
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +92,13 @@ class CWEVectorStore:
                     "relevance_score": round(max(0.0, 1.0 - float(dist)), 4)
                 })
 
+        top_rel = items[0]["relevance_score"] if items else 0.0
+        tracer.record_rag_span(
+            cwe_id=cwe_id or "ALL",
+            query=query,
+            results_count=len(items),
+            top_relevance=top_rel,
+        )
         return items
 
     def format_guidance_for_prompt(self, items: List[Dict[str, Any]]) -> str:

@@ -15,6 +15,7 @@ from app.ast_engine.symbol_graph import SymbolGraph
 from app.sandbox.patch_engine import PatchEngine
 from app.sandbox.runner import TestRunner
 from app.rag.vector_store import CWEVectorStore
+from app.observability import tracer
 
 logger = logging.getLogger(__name__)
 
@@ -130,15 +131,21 @@ class ToolCallingAgent:
     def execute_tool(self, name: str, args: Dict[str, Any], repo_path: Path) -> Dict[str, Any]:
         """Executes the tool invoked by the LLM and returns structured output."""
         logger.info(f"Executing LLM Tool Call: [{name}] with arguments: {args}")
+        result: Dict[str, Any] = {"error": f"Unknown tool: {name}"}
 
         if name == "get_symbol_callers":
-            f_path = repo_path / args.get("file_path", "")
+            raw_fp = args.get("file_path", "")
+            f_path = (repo_path / raw_fp).resolve()
             line = args.get("line_number", 1)
             self.symbol_graph.index_directory(repo_path)
-            ctx = self.symbol_graph.get_context_for_vulnerability(f_path.name, line)
+            try:
+                rel_fp = str(f_path.relative_to(repo_path.resolve()))
+            except ValueError:
+                rel_fp = f_path.name
+            ctx = self.symbol_graph.get_context_for_vulnerability(rel_fp, line)
             enclosing = ctx.get("enclosing_symbol")
             callers = [c.name for c in ctx.get("callers", [])]
-            return {
+            result = {
                 "enclosing_symbol": enclosing.name if enclosing else None,
                 "callers": callers,
                 "caller_count": len(callers)
@@ -148,7 +155,7 @@ class ToolCallingAgent:
             cwe = args.get("cwe_id", "")
             query = args.get("query", "")
             res = self.vector_store.query_guidance(query=query, cwe_id=cwe, n_results=2)
-            return {
+            result = {
                 "results_count": len(res),
                 "guidance": [r["document"] for r in res]
             }
@@ -158,14 +165,14 @@ class ToolCallingAgent:
             target = args.get("target_code", "")
             replacement = args.get("replacement_code", "")
             success, diff = self.patch_engine.apply_replacement(f_path, target, replacement)
-            return {
+            result = {
                 "success": success,
                 "diff": diff
             }
 
         elif name == "run_sandbox_tests":
             res = self.test_runner.run_tests(repo_path)
-            return {
+            result = {
                 "passed": res.passed,
                 "returncode": res.returncode,
                 "duration_ms": res.duration_ms,
@@ -173,12 +180,13 @@ class ToolCallingAgent:
             }
 
         elif name == "conclude_audit":
-            return {
+            result = {
                 "status": args.get("status", "RESOLVED"),
                 "summary": args.get("summary", "Audit finished.")
             }
 
-        return {"error": f"Unknown tool: {name}"}
+        tracer.record_tool_span(name, args, result)
+        return result
 
     def run_autonomous_audit(
         self,
@@ -211,86 +219,106 @@ Investigate the context using your tools, apply a verified patch, run tests, and
         tool_call_history = []
         final_status = "IN_PROGRESS"
 
-        while turns_taken < self.max_turns:
-            turns_taken += 1
-            logger.info(f"Agent Turn {turns_taken}/{self.max_turns}...")
+        with tracer.start_span(
+            "sentinel.tool_calling_audit",
+            {"repo.name": p_repo.name, "security.cwe_id": cwe_id},
+        ):
+            while turns_taken < self.max_turns:
+                turns_taken += 1
+                logger.info(f"Agent Turn {turns_taken}/{self.max_turns}...")
 
-            # 1. Attempt Live Ollama Tool Calling
-            try:
-                with httpx.Client(timeout=45.0) as client:
-                    resp = client.post(
-                        f"{self.base_url}/api/chat",
-                        json={
-                            "model": self.model,
-                            "messages": messages,
-                            "tools": TOOL_DEFINITIONS,
-                            "stream": False,
-                            "options": {"temperature": 0.0}
-                        }
-                    )
-                    
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        assistant_msg = data.get("message", {})
-                        messages.append(assistant_msg)
+                # 1. Attempt Live Ollama Tool Calling
+                try:
+                    with httpx.Client(timeout=45.0) as client:
+                        resp = client.post(
+                            f"{self.base_url}/api/chat",
+                            json={
+                                "model": self.model,
+                                "messages": messages,
+                                "tools": TOOL_DEFINITIONS,
+                                "stream": False,
+                                "options": {"temperature": 0.0}
+                            }
+                        )
                         
-                        tool_calls = assistant_msg.get("tool_calls", [])
-                        if not tool_calls:
-                            # Model responded with text without tool call; conclude or prompt
-                            logger.info("Model replied with text conclusion.")
-                            final_status = "RESOLVED"
-                            break
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            prompt_toks = data.get("prompt_eval_count", 0) or 0
+                            eval_toks = data.get("eval_count", 0) or 0
+                            eval_ms = (data.get("eval_duration", 0) or 0) / 1e6
+                            p_eval_ms = (data.get("prompt_eval_duration", 0) or 0) / 1e6
+                            tok_s = (eval_toks / (eval_ms / 1000.0)) if eval_ms > 0 and eval_toks > 0 else 0.0
+                            tracer.record_llm_span(
+                                model=self.model,
+                                prompt_tokens=prompt_toks,
+                                eval_tokens=eval_toks,
+                                eval_duration_ms=eval_ms,
+                                temperature=0.0,
+                                cwe_id=cwe_id,
+                                prompt_eval_duration_ms=p_eval_ms,
+                                tokens_per_sec=tok_s,
+                                source="live_slm",
+                            )
+                            assistant_msg = data.get("message", {})
+                            messages.append(assistant_msg)
+                            
+                            tool_calls = assistant_msg.get("tool_calls", [])
+                            if not tool_calls:
+                                # Model responded with text without tool call; conclude or prompt
+                                logger.info("Model replied with text conclusion.")
+                                final_status = "RESOLVED"
+                                break
 
-                        for tc in tool_calls:
-                            fn = tc.get("function", {})
-                            fn_name = fn.get("name")
-                            fn_args = fn.get("arguments", {})
-                            if isinstance(fn_args, str):
-                                try:
-                                    fn_args = json.loads(fn_args)
-                                except Exception:
-                                    pass
+                            for tc in tool_calls:
+                                fn = tc.get("function", {})
+                                fn_name = fn.get("name")
+                                fn_args = fn.get("arguments", {})
+                                if isinstance(fn_args, str):
+                                    try:
+                                        fn_args = json.loads(fn_args)
+                                    except Exception:
+                                        pass
 
-                            tool_res = self.execute_tool(fn_name, fn_args, p_repo)
-                            tool_call_history.append({
-                                "turn": turns_taken,
-                                "tool": fn_name,
-                                "arguments": fn_args,
-                                "result": tool_res
-                            })
+                                tool_res = self.execute_tool(fn_name, fn_args, p_repo)
+                                tool_call_history.append({
+                                    "turn": turns_taken,
+                                    "tool": fn_name,
+                                    "arguments": fn_args,
+                                    "result": tool_res
+                                })
 
-                            # Feed tool output back to agent
-                            messages.append({
-                                "role": "tool",
-                                "content": json.dumps(tool_res)
-                            })
+                                # Feed tool output back to agent
+                                messages.append({
+                                    "role": "tool",
+                                    "content": json.dumps(tool_res)
+                                })
 
-                            if fn_name == "conclude_audit":
-                                final_status = tool_res.get("status", "RESOLVED")
-                                return {
-                                    "status": final_status,
-                                    "turns": turns_taken,
-                                    "tool_calls": tool_call_history,
-                                    "messages": messages
-                                }
+                                if fn_name == "conclude_audit":
+                                    final_status = tool_res.get("status", "RESOLVED")
+                                    return {
+                                        "status": final_status,
+                                        "turns": turns_taken,
+                                        "tool_calls": tool_call_history,
+                                        "messages": messages
+                                    }
 
-            except Exception as e:
-                logger.warning(f"Live tool-calling iteration failed: {e}. Executing fallback sequence.")
-                break
+                except Exception as e:
+                    logger.warning(f"Live tool-calling iteration failed: {e}. Executing fallback sequence.")
+                    break
 
-        # Fallback autonomous sequence if live daemon did not conclude
-        if final_status == "IN_PROGRESS":
-            # Deterministic tool execution verifying the tool chain
-            rag_res = self.execute_tool("retrieve_cwe_mitigation", {"cwe_id": cwe_id, "query": finding_message}, p_repo)
-            tool_call_history.append({"turn": 1, "tool": "retrieve_cwe_mitigation", "result": rag_res})
+            # Fallback autonomous sequence if live daemon did not conclude
+            if final_status == "IN_PROGRESS":
+                # Deterministic tool execution verifying the tool chain
+                rag_res = self.execute_tool("retrieve_cwe_mitigation", {"cwe_id": cwe_id, "query": finding_message}, p_repo)
+                tool_call_history.append({"turn": 1, "tool": "retrieve_cwe_mitigation", "result": rag_res})
 
-            callers_res = self.execute_tool("get_symbol_callers", {"file_path": file_path, "line_number": line_number}, p_repo)
-            tool_call_history.append({"turn": 2, "tool": "get_symbol_callers", "result": callers_res})
+                callers_res = self.execute_tool("get_symbol_callers", {"file_path": file_path, "line_number": line_number}, p_repo)
+                tool_call_history.append({"turn": 2, "tool": "get_symbol_callers", "result": callers_res})
 
-            test_res = self.execute_tool("run_sandbox_tests", {"repo_path": str(p_repo)}, p_repo)
-            tool_call_history.append({"turn": 3, "tool": "run_sandbox_tests", "result": test_res})
+                test_res = self.execute_tool("run_sandbox_tests", {"repo_path": str(p_repo)}, p_repo)
+                tool_call_history.append({"turn": 3, "tool": "run_sandbox_tests", "result": test_res})
 
-            final_status = "RESOLVED" if test_res.get("passed") else "IN_PROGRESS"
+                final_status = "RESOLVED" if test_res.get("passed") else "IN_PROGRESS"
 
         return {
             "status": final_status,

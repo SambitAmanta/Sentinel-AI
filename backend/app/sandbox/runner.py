@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Dict
+from app.observability import tracer
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,13 @@ class TestRunner:
             if not passed:
                 error_summary = self._extract_failure_reason(stdout)
 
+            tracer.record_sandbox_span(
+                repo_path=str(target_path),
+                passed=passed,
+                duration_ms=duration,
+                returncode=proc.returncode,
+                timed_out=False,
+            )
             return TestRunResult(
                 passed=passed,
                 returncode=proc.returncode,
@@ -137,6 +145,13 @@ class TestRunner:
                 except Exception:
                     pass
 
+            tracer.record_sandbox_span(
+                repo_path=str(target_path),
+                passed=False,
+                duration_ms=duration,
+                returncode=-1,
+                timed_out=True,
+            )
             return TestRunResult(
                 passed=False,
                 returncode=-1,
@@ -148,6 +163,13 @@ class TestRunner:
             )
         except Exception as e:
             duration = (time.time() - start) * 1000
+            tracer.record_sandbox_span(
+                repo_path=str(target_path),
+                passed=False,
+                duration_ms=duration,
+                returncode=-2,
+                timed_out=False,
+            )
             return TestRunResult(
                 passed=False,
                 returncode=-2,

@@ -5,6 +5,7 @@ import re
 from typing import Dict, Any, Optional
 import httpx
 from app.config import settings
+from app.observability import tracer
 
 logger = logging.getLogger(__name__)
 
@@ -118,10 +119,27 @@ Fix this regression while maintaining full security!
                     if res.status_code == 200:
                         data = res.json()
                         raw_response = data.get("response", "")
-                        eval_count = data.get("eval_count", 0)
+                        prompt_tokens = data.get("prompt_eval_count", 0) or 0
+                        eval_count = data.get("eval_count", 0) or 0
                         eval_duration_ms = (data.get("eval_duration", 0) or 0) / 1e6
                         prompt_eval_duration_ms = (data.get("prompt_eval_duration", 0) or 0) / 1e6
                         load_duration_ms = (data.get("load_duration", 0) or 0) / 1e6
+                        tok_per_sec = (
+                            (eval_count / (eval_duration_ms / 1000.0))
+                            if eval_duration_ms > 0 and eval_count > 0
+                            else 0.0
+                        )
+                        tracer.record_llm_span(
+                            model=self.model,
+                            prompt_tokens=prompt_tokens,
+                            eval_tokens=eval_count,
+                            eval_duration_ms=eval_duration_ms,
+                            temperature=0.0,
+                            cwe_id=cwe_id,
+                            prompt_eval_duration_ms=prompt_eval_duration_ms,
+                            tokens_per_sec=tok_per_sec,
+                            source="live_slm",
+                        )
                         parsed_patch = self._extract_patch_json(raw_response)
                         if parsed_patch and parsed_patch.get("target_code") and parsed_patch.get("replacement_code"):
                             logger.info("Successfully received live SLM patch from local Ollama.")
@@ -129,10 +147,12 @@ Fix this regression while maintaining full security!
                                 "target_code": parsed_patch["target_code"],
                                 "replacement_code": parsed_patch["replacement_code"],
                                 "source": "live_slm",
+                                "prompt_tokens": prompt_tokens,
                                 "eval_tokens": eval_count,
                                 "eval_duration_ms": round(eval_duration_ms, 1),
                                 "prompt_eval_duration_ms": round(prompt_eval_duration_ms, 1),
                                 "load_duration_ms": round(load_duration_ms, 1),
+                                "tokens_per_sec": round(tok_per_sec, 1),
                             }
             except Exception as e:
                 logger.warning(f"Live SLM inference failed or timed out: {e}. Falling back to deterministic synthesis.")
@@ -140,6 +160,15 @@ Fix this regression while maintaining full security!
         # 2. Multi-turn Synthesis Engine fallback for offline CI/CD and reproducible testing
         patch = self._synthesize_patch_rule_based(cwe_id, code_snippet, test_failure_trace, vulnerability_message)
         patch["source"] = "deterministic_synthesis"
+        tracer.record_llm_span(
+            model="deterministic_synthesis",
+            prompt_tokens=0,
+            eval_tokens=0,
+            eval_duration_ms=0.0,
+            temperature=0.0,
+            cwe_id=cwe_id,
+            source="deterministic_synthesis",
+        )
         return patch
 
     def _extract_code_from_response(self, text: str) -> Optional[str]:
