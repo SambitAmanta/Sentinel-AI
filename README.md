@@ -84,9 +84,12 @@ To prevent conflation between live model sampling and deterministic pipeline mec
 
 | Dataset / Evaluation Layer | Scenarios | Single-Shot Pass Rate (Attempt 1) | SentinelAI Loop Pass Rate (≤3 Attempts) | Healing Gain | Median Latency (p50) | Tail Latency (p95) | Primary Validation Goal |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **Live SLM: Fresh Unseen Eval Set** | 8 | **62.5%** (5/8) | **87.5%** (7/8) | **+2 scenarios** (5/8 → 7/8) | **~5.9s** (5,856.5 ms) | **~18.0s** (17,986.5 ms) | Evaluates unseen scenarios from same CWE families |
-| **Live SLM: Development Set** | 12 | **50.0%** (6/12) | **58.3%** (7/12) | **+1 scenario** (6/12 → 7/12) | **~6.3s** (6,307.0 ms) | **~20.6s** (20,584.1 ms) | Evaluates purpose-built contract bounds |
-| **Live SLM: Combined Full Suite** | **20** | **55.0%** (11/20) | **70.0%** (14/20) | **+3 scenarios** (11/20 → 14/20) | **~6.0s** (6,026.0 ms) | **~18.6s** (18,605.4 ms) | Full consumer GPU generative refactoring |
+| **Live SLM: Fresh Unseen Eval Set (Baseline)** | 8 | **62.5%** (5/8) | **87.5%** (7/8) | **+2 scenarios** (5/8 → 7/8) | **~5.9s** (5,856.5 ms) | **~18.0s** (17,986.5 ms) | Evaluates unseen scenarios from same CWE families |
+| **Live SLM: Development Set (Baseline)** | 12 | **50.0%** (6/12) | **58.3%** (7/12) | **+1 scenario** (6/12 → 7/12) | **~6.3s** (6,307.0 ms) | **~20.6s** (20,584.1 ms) | Evaluates purpose-built contract bounds |
+| **Live SLM: Combined Full Suite (Baseline)** | **20** | **55.0%** (11/20) | **70.0%** (14/20) | **+3 scenarios** (11/20 → 14/20) | **~6.0s** (6,026.0 ms) | **~18.6s** (18,605.4 ms) | Full consumer GPU generative refactoring |
+| **Live SLM: Full Suite (+ChromaDB RAG & Guardrails)** | **20** | **50.0%** (10/20) | **65.0%** (13/20) | **+3 scenarios** (10/20 → 13/20) | **~10.7s** (10,664.6 ms) | **~20.2s** (20,150.9 ms) | Grounded LangGraph + ChromaDB Vector RAG (`19.9k` in / `3.0k` out tok) |
+| **Live SLM: Full Suite (Ablation: `--ablation no_rag`)** | **20** | **45.0%** (9/20) | **65.0%** (13/20) | **+4 scenarios** (9/20 → 13/20) | **~8.6s** (8,620.2 ms) | **~18.8s** (18,838.5 ms) | Isolates RAG lift on Attempt 1 (`+1` single-shot, `16.7k` in tok) |
+| **Live SLM: Autonomous `ToolCallingAgent` (Eval Set)** | **8** | **0.0%** (0/8 on Turn 1) | **75.0%** (6/8, ≤6 turns) | **+6 scenarios** via live tool calls | **~18.6s** (18,647.7 ms) | **~23.0s** (22,951.0 ms) | 53 autonomous tool calls (`47.2k` in / `2.2k` out tok, 5.50 mean turns) |
 | **Live SLM: Dev Set (Ablation: No Grounding / No Imports)** | 12 | **25.0%** (3/12) | **25.0%** (3/12) | **0 scenarios** | **~5.8s** | **~17.2s** | Reproduces raw baseline before driver grounding & import resolver |
 | **Deterministic Pipeline Harness (Dev)** | 12 | **66.7%** (8/12) | **100.0%** (12/12) | **+4 scenarios** (8/12 → 12/12) | **~2.09s** (2,088.1 ms) | **~3.44s** (3,441.6 ms) | Validates orchestration, AST context & rollback |
 | **Deterministic Pipeline Harness (Eval)** | 8 | **87.5%** (7/8) | **100.0%** (8/8) | **+1 scenario** (7/8 → 8/8) | **~2.05s** (2,047.3 ms) | **~4.01s** (4,013.6 ms) | Deterministic generalization verification |
@@ -214,10 +217,10 @@ The frontend is an interactive developer studio built with **Vite, React 19, Typ
 └─────────────────┴──────────────────────────────────┴───────────────────┘
 ```
 
-* **Header Controls**: Quick scenario preset switcher (12 presets covering SQLi, Command Injection, Path Traversal, Zip Slip, SSRF, Deserialization, Broken Crypto, Hardcoded Secrets, ReDoS, and XSS), GPU hardware status badge, and audit execution button.
+* **Header Controls**: Quick scenario preset switcher (all 20 scenarios grouped into 12 Dev + 8 Withheld Eval presets), Agent Mode selector (`LangGraph Loop` vs `Tool-Calling Agent`), `RAG: ON/OFF` toggle, GPU hardware badge, and audit execution button.
 * **Triage Panel**: Real-time summary metrics, severity badges (`CRITICAL`, `HIGH`), and CWE mapping.
 * **Monaco Diff Editor**: Side-by-side syntax-highlighted editor showing deleted lines in red and parameterized secure code in green.
-* **Live Reasoning Stream**: Terminal-style drawer streaming node transitions, thought tokens, and sandbox test execution times.
+* **Live Reasoning Stream & OpenTelemetry Trace Waterfall**: Tabbed right-hand drawer toggling between live SSE node logs and the visual OpenTelemetry GenAI span waterfall (input/output tokens, `tok/s`, RAG relevance scores, tool calls, and sandbox timings).
 
 ---
 
@@ -267,11 +270,11 @@ Open [http://localhost:5173](http://localhost:5173) in your browser.
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `POST` | `/api/audit/start` | Initiates an autonomous audit for `repository_path`. Returns `session_id`. |
-| `GET` | `/api/audit/stream/{session_id}` | Server-Sent Events (SSE) streaming thought tokens, logs, and unified diffs. |
+| `POST` | `/api/audit/start` | Initiates an audit for `repository_path` (`agent_mode`: `graph` \| `tool_calling`, `enable_rag`). Returns `session_id`. |
+| `GET` | `/api/audit/stream/{session_id}` | Server-Sent Events (SSE) streaming thought tokens, logs, unified diffs, and `trace_id`. |
 | `GET` | `/api/audit/status/{session_id}` | Retrieves the current state, findings, and applied diffs for a session. |
-| `GET` | `/api/telemetry/metrics` | Returns aggregated metrics: total audits, mean duration, and fix rate. |
-| `GET` | `/api/telemetry/traces` | Returns OpenTelemetry distributed trace waterfalls for agent spans and tool calls. |
+| `GET` | `/api/telemetry/metrics` | Returns aggregated metrics: total audits, mean duration, token counts, and fix rate. |
+| `GET` | `/api/telemetry/traces` | Returns OpenTelemetry GenAI trace waterfalls and stats (optional `?trace_id=` filter). |
 | `POST` | `/api/rag/query` | Semantic vector search over CWE mitigation guidelines using local ChromaDB. |
 | `POST` | `/api/mcp/tool` | Executes a tool on the SentinelAI MCP server directly over HTTP. |
 | `GET` | `/api/health` | Health-check endpoint reporting app version and local model configuration. |
@@ -282,6 +285,9 @@ Open [http://localhost:5173](http://localhost:5173) in your browser.
 
 ```text
 AI_Studio/
+├── .github/
+│   ├── pull_request_template.md         # Standard PR summary & verification checklist
+│   └── workflows/ci.yml                 # GitHub Actions CI (pytest + Vite/TS build)
 ├── project_analysis.md                  # Comprehensive architectural specification
 ├── pyproject.toml                       # Pytest and project tooling configuration
 ├── README.md                            # Complete documentation & quickstart
@@ -321,29 +327,31 @@ AI_Studio/
 │   │       ├── patch_engine.py          # Unified git diff generator & rollback engine
 │   │       └── runner.py                # Dual-mode container & scrubbed subprocess test runner
 │   │
-│   └── tests/                           # Unit and integration test suites (9 test suites, 18 tests)
+│   └── tests/                           # Unit and integration test suites (10 suites, 25 tests)
 │       ├── test_agent_loop.py           # LangGraph self-healing loop tests
-│       ├── test_api_direct.py           # FastAPI route handler direct tests
+│       ├── test_api_direct.py           # FastAPI route & SSE state sync direct tests
 │       ├── test_ast_engine.py           # Tree-sitter symbol graph & caller tests
 │       ├── test_mcp_server.py           # Model Context Protocol (MCP 2.x) server tests
-│       ├── test_opentelemetry_tracing.py # OpenTelemetry trace waterfall & span tests
+│       ├── test_opentelemetry_tracing.py # OpenTelemetry linked waterfall & span tests
 │       ├── test_rag_vector_store.py     # ChromaDB Vector RAG semantic search tests
+│       ├── test_security_guardrails.py  # Pydantic schema, prompt-isolation & ast.parse guards
 │       ├── test_tool_calling.py         # Dynamic LLM function calling tests
 │       ├── test_sandbox_fault_injection.py # Infinite loop & host write escape containment
-│       └── test_telemetry.py            # Audit metrics tracking tests
+│       └── test_telemetry.py            # Audit metrics & GenAI token tracking tests
 │
 ├── frontend/                            # Interactive Developer Studio (React + Monaco)
 │   ├── src/
 │   │   ├── components/
-│   │   │   ├── Header.tsx               # Control bar & 12 scenario preset selectors
+│   │   │   ├── Header.tsx               # Control bar, 20 presets, Agent Mode & RAG toggles
 │   │   │   ├── VulnerabilityList.tsx    # Triage list & severity cards
 │   │   │   ├── DiffViewer.tsx           # Monaco side-by-side diff viewer
-│   │   │   └── ReasoningStream.tsx      # Terminal SSE reasoning stream
+│   │   │   ├── ReasoningStream.tsx      # Terminal SSE reasoning stream
+│   │   │   └── TraceWaterfall.tsx       # OpenTelemetry GenAI span waterfall viewer
 │   │   ├── hooks/
-│   │   │   └── useAuditStream.ts        # SSE event stream connection hook
+│   │   │   └── useAuditStream.ts        # SSE stream & OpenTelemetry trace fetcher
 │   │   ├── types/
 │   │   │   └── audit.ts                 # TypeScript type definitions
-│   │   ├── App.tsx                      # 3-column studio layout
+│   │   ├── App.tsx                      # 3-column studio layout with tabbed observability
 │   │   └── main.tsx
 │   ├── package.json
 │   └── vite.config.ts
@@ -354,7 +362,7 @@ AI_Studio/
     │   └── [Eval Set: SCENARIO-13..20]  # 8 fresh unseen evaluation scenarios
     ├── held_out_tests/                  # Independent evaluation suite (exploit & contract tests)
     │   └── test_held_out.py             # Subprocess held-out exploit & contract verification
-    ├── run_benchmark.py                 # Automated benchmark evaluator (--dataset dev|eval|all)
+    ├── run_benchmark.py                 # Automated evaluator (--dataset, --ablation, --agent-mode)
     └── BENCHMARK_REPORT.md              # Empirical evaluation report
 ```
 
@@ -362,13 +370,12 @@ AI_Studio/
 
 ## 💼 Resume Skills & Bullet Points (Ready for Copy-Paste)
 
-### Skills Line for AI / LLM Engineer Roles
+### Skills Line for AI / LLM Engineer Roles (1-Page Compact)
 ```latex
-\textbf{AI \& LLM Systems}{: LangGraph (Agentic Workflows), Model Context Protocol (MCP 2.x), Dynamic LLM Tool Calling, Local Vector RAG (ChromaDB), Ollama (Local GPU Inference), OpenTelemetry Tracing, Code-Context Retrieval (Tree-sitter AST), LLM Evaluation \& Benchmarking (Pass@k, Ablation Studies)}
+\textbf{AI and LLM}{: LangGraph, PyTorch, MCP, RAG (ChromaDB), Ollama, LLM Tool Calling, OpenTelemetry, Evals}
 ```
 
-### AI Code Security & Refactoring Agent | Python, FastAPI, LangGraph, MCP, ChromaDB, Tree-sitter, React/TypeScript
-* Lifted a local Qwen2.5-Coder-7B from 55% (single attempt) to 70% (≤3-attempt reflection loop) verified fixes across 20 scenarios and 9 CWE classes with held-out exploit grading, using a LangGraph scan → patch → test → reflect pipeline (Tree-sitter symbol graph, Bandit/AST security gate), including 5/8 → 7/8 on 8 scenarios withheld from development.
-* Developed an official Model Context Protocol (MCP 2.x) server and dynamic tool-calling engine, enabling the local SLM to autonomously query AST symbol graphs, execute sandbox test suites, and retrieve CWE remediation guidance via a local ChromaDB Vector RAG store.
-* Doubled development-set single-shot success from 25% to 50% with driver-aware prompt grounding and a generic stdlib import resolver, and terminated runaway test processes in under 5s with automatic rollback of failing patches in a timeout-enforced, environment-scrubbed subprocess sandbox.
-* Delivered a React/TypeScript studio (Monaco diff, live reasoning stream) over FastAPI Server-Sent Events, running offline on an 8GB GPU at 43–62 tok/s with ~6s median (~19s p95) latency and end-to-end OpenTelemetry distributed tracing.
+### AI Code Security Agent | Python, FastAPI, LangGraph, MCP, ChromaDB, Tree-sitter
+* Raised a local 7B model's verified fix rate from **55% to 70%** across 20 scenarios (9 CWEs) via a LangGraph scan, patch, test, reflect loop graded on held-out exploits (**5/8 to 7/8** on withheld scenarios); ablated ChromaDB Vector RAG (**45% to 50%** Attempt 1) and autonomous tool calling (**75%** on 8 withheld scenarios across 53 tool calls).
+* Built an MCP server and dynamic LLM tool-calling engine so the local model queries Tree-sitter AST symbol graphs, validates `ast.parse` syntax in a scrubbed subprocess sandbox with rollback, and retrieves CWE fixes from ChromaDB.
+* Built a live-reasoning UI over FastAPI SSE; runs offline on an 8 GB GPU at 43–62 tok/s (**~6 s** median, **~19 s** p95) with end-to-end OpenTelemetry spans tracking tokens, tool calls, and step latencies.
