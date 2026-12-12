@@ -1,6 +1,7 @@
 """FastAPI application providing REST endpoints and SSE real-time streaming for SentinelAI."""
 import asyncio
 import json
+import time
 import uuid
 from pathlib import Path
 from typing import Dict
@@ -87,12 +88,18 @@ async def start_audit(payload: dict, background_tasks: BackgroundTasks):
 def run_agent_session(session_id: str, agent: SentinelAgent, state: AgentState, queue: asyncio.Queue):
     sessions[session_id]["status"] = "RUNNING"
     queue.put_nowait({"type": "status_change", "status": "RUNNING", "message": "Agent loop initialized."})
+    audit_start = time.time()
 
     try:
         accumulated_logs_len = 0
         for output in agent.graph.stream(state):
-            for node_name, node_state in output.items():
+            for _node_name, node_state in output.items():
                 if isinstance(node_state, dict):
+                    # Sync LangGraph partial node deltas back onto the tracked session AgentState
+                    for key, val in node_state.items():
+                        if hasattr(state, key):
+                            setattr(state, key, val)
+
                     new_logs = node_state.get("logs", [])
                     if len(new_logs) > accumulated_logs_len:
                         for log_msg in new_logs[accumulated_logs_len:]:
@@ -102,22 +109,24 @@ def run_agent_session(session_id: str, agent: SentinelAgent, state: AgentState, 
                     node_status = node_state.get("status")
                     if node_status:
                         queue.put_nowait({"type": "status_change", "status": node_status})
-        
+
+        total_duration_ms = round((time.time() - audit_start) * 1000, 2)
         sessions[session_id]["state"] = state
         sessions[session_id]["result"] = state
         sessions[session_id]["status"] = "COMPLETED"
 
-        # Record run telemetry
+        # Record run telemetry with actual execution metrics
         resolved_count = sum(1 for f in state.findings if f.status.value == "RESOLVED")
+        total_iters = sum(max(1, f.iterations_taken) for f in state.findings) if state.findings else 1
         telemetry.record_run(
             audit_id=session_id,
             target_repo=state.repository_path,
-            duration_ms=1500.0,
-            files_scanned=len(state.findings),
+            duration_ms=total_duration_ms,
+            files_scanned=len({f.file_path for f in state.findings}) or 1,
             detected=len(state.findings),
             resolved=resolved_count,
-            iterations=1,
-            sandbox_time_ms=1300.0,
+            iterations=total_iters,
+            sandbox_time_ms=0.0,
             status="COMPLETED",
         )
 

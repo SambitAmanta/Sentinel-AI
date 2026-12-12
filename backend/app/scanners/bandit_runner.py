@@ -39,8 +39,14 @@ class BanditScanner:
         if bandit_executable:
             self.bandit_exec = bandit_executable
         else:
-            venv_bandit = Path(sys.prefix) / "Scripts" / "bandit.exe"
-            self.bandit_exec = str(venv_bandit) if venv_bandit.exists() else "bandit"
+            win_bandit = Path(sys.prefix) / "Scripts" / "bandit.exe"
+            posix_bandit = Path(sys.prefix) / "bin" / "bandit"
+            if win_bandit.exists():
+                self.bandit_exec = str(win_bandit)
+            elif posix_bandit.exists():
+                self.bandit_exec = str(posix_bandit)
+            else:
+                self.bandit_exec = "bandit"
 
     def scan_directory(self, target_dir: str | Path) -> AuditReport:
         target_path = Path(target_dir).resolve()

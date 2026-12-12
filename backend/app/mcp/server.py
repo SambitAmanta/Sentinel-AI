@@ -69,17 +69,21 @@ def scan_repository(repo_path: str) -> Dict[str, Any]:
     name="get_symbol_callers",
     description="Resolves the enclosing function/method and cross-file caller dependencies for a vulnerability using Tree-sitter CST call graphs."
 )
-def get_symbol_callers(file_path: str, line_number: int) -> Dict[str, Any]:
+def get_symbol_callers(file_path: str, line_number: int, repo_path: Optional[str] = None) -> Dict[str, Any]:
     """Retrieves enclosing symbol and callers across the codebase for the specified line."""
     p = Path(file_path).resolve()
     if not p.exists():
         return {"error": f"File not found: {file_path}"}
 
-    # Index the parent repository if not already indexed
-    repo_root = p.parent
+    repo_root = Path(repo_path).resolve() if repo_path else p.parent
     symbol_graph.index_directory(repo_root)
 
-    ctx = symbol_graph.get_context_for_vulnerability(p.name, line_number)
+    try:
+        rel_path = str(p.relative_to(repo_root))
+    except ValueError:
+        rel_path = p.name
+
+    ctx = symbol_graph.get_context_for_vulnerability(rel_path, line_number)
     enclosing = ctx.get("enclosing_symbol")
     callers = [c.name for c in ctx.get("callers", [])]
 
@@ -87,7 +91,7 @@ def get_symbol_callers(file_path: str, line_number: int) -> Dict[str, Any]:
         "file_path": str(p),
         "line_number": line_number,
         "enclosing_symbol": enclosing.name if enclosing else None,
-        "enclosing_type": enclosing.type if enclosing else None,
+        "enclosing_kind": enclosing.kind if enclosing else None,
         "callers": callers,
         "caller_count": len(callers),
     }

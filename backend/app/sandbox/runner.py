@@ -1,6 +1,7 @@
 """Isolated subprocess test execution runner with environment scrub and timeout containment."""
 import logging
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -35,8 +36,14 @@ class TestRunner:
         if pytest_executable:
             self.pytest_exec = pytest_executable
         else:
-            venv_pytest = Path(sys.prefix) / "Scripts" / "pytest.exe"
-            self.pytest_exec = str(venv_pytest) if venv_pytest.exists() else "pytest"
+            win_pytest = Path(sys.prefix) / "Scripts" / "pytest.exe"
+            posix_pytest = Path(sys.prefix) / "bin" / "pytest"
+            if win_pytest.exists():
+                self.pytest_exec = str(win_pytest)
+            elif posix_pytest.exists():
+                self.pytest_exec = str(posix_pytest)
+            else:
+                self.pytest_exec = "pytest"
 
         # Initialize optional Docker container runner
         try:
@@ -81,14 +88,17 @@ class TestRunner:
         proc = None
 
         try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(target_path),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=env,
-            )
+            popen_kwargs: Dict = {
+                "cwd": str(target_path),
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "env": env,
+            }
+            if os.name != "nt":
+                popen_kwargs["start_new_session"] = True
+
+            proc = subprocess.Popen(cmd, **popen_kwargs)
             stdout, stderr = proc.communicate(timeout=self.timeout_seconds)
             duration = (time.time() - start) * 1000
             passed = proc.returncode == 0
@@ -109,16 +119,23 @@ class TestRunner:
 
         except subprocess.TimeoutExpired:
             duration = (time.time() - start) * 1000
-            # Kill process tree on Windows
+            # Terminate process tree cleanly on both Windows and POSIX
             if proc:
                 try:
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                        capture_output=True,
-                        timeout=5,
-                    )
+                    if os.name == "nt":
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            capture_output=True,
+                            timeout=5,
+                        )
+                    else:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                 except Exception:
                     proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
 
             return TestRunResult(
                 passed=False,
