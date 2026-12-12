@@ -3,11 +3,13 @@
 # API & Streaming
 fastapi>=0.110.0
 uvicorn[standard]>=0.28.0
-pydantic>=2.6.0
+pydantic>=2.12.0
 pydantic-settings>=2.2.0
 sse-starlette>=2.0.0
 httpx>=0.27.0
 python-dotenv>=1.0.0
+PyYAML>=6.0.0
+rich>=13.0.0
 
 # Modern Tree-sitter & Native Language Grammars
 tree-sitter>=0.24.0
@@ -15,9 +17,15 @@ tree-sitter-python>=0.25.0
 tree-sitter-javascript>=0.25.0
 tree-sitter-typescript>=0.23.0
 
-# Agent Orchestration
+# Agent Orchestration, MCP & Local Vector RAG
 langgraph>=0.0.30
 langchain-core>=0.1.40
+mcp>=2.0.0
+chromadb>=1.0.0
+
+# Observability & Distributed Tracing
+opentelemetry-api>=1.28.0
+opentelemetry-sdk>=1.28.0
 
 # Static Analysis & Security
 bandit>=1.7.8

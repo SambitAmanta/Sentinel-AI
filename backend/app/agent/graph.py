@@ -12,6 +12,7 @@ from app.scanners.bandit_runner import BanditScanner
 from app.scanners.schemas import FindingStatus, Severity
 from app.sandbox.patch_engine import PatchEngine
 from app.sandbox.runner import TestRunner
+from app.observability import tracer
 
 logger = logging.getLogger(__name__)
 
@@ -71,19 +72,22 @@ class SentinelAgent:
 
     def node_scan_and_index(self, state: AgentState) -> Dict[str, Any]:
         repo_path = Path(state.repository_path).resolve()
-        state.add_log(f"🔍 Ingesting codebase and parsing AST: {repo_path.name}")
-        
-        # AST Symbol Indexing
-        indexed_files = self.symbol_graph.index_directory(repo_path)
-        state.add_log(f"🌲 Tree-sitter indexed {indexed_files} source files into symbol call graph.")
+        with tracer.start_span("sentinel.node.scan_and_index", {"repo.name": repo_path.name}) as span:
+            state.add_log(f"🔍 Ingesting codebase and parsing AST: {repo_path.name}")
+            
+            # AST Symbol Indexing
+            indexed_files = self.symbol_graph.index_directory(repo_path)
+            state.add_log(f"🌲 Tree-sitter indexed {indexed_files} source files into symbol call graph.")
 
-        # Static Vulnerability Scanning
-        report = self.scanner.scan_directory(repo_path)
-        state.findings = report.findings
-        state.add_log(f"🛡️ Security scan complete: found {len(report.findings)} actionable vulnerabilities.")
-        state.status = "SCAN_COMPLETE"
+            # Static Vulnerability Scanning
+            report = self.scanner.scan_directory(repo_path)
+            state.findings = report.findings
+            span.set_attribute("scan.indexed_files", indexed_files)
+            span.set_attribute("scan.findings_count", len(report.findings))
+            state.add_log(f"🛡️ Security scan complete: found {len(report.findings)} actionable vulnerabilities.")
+            state.status = "SCAN_COMPLETE"
 
-        return {"findings": state.findings, "status": state.status, "logs": state.logs}
+            return {"findings": state.findings, "status": state.status, "logs": state.logs}
 
     def node_select_finding(self, state: AgentState) -> Dict[str, Any]:
         if state.current_finding_index >= len(state.findings):
@@ -108,109 +112,130 @@ class SentinelAgent:
         repo_path = Path(state.repository_path).resolve()
         target_file = repo_path / finding.file_path
 
-        state.add_log(f"🧠 Context retrieval: resolving callers for {finding.file_path}:{finding.line_start}")
-        ctx = self.symbol_graph.get_context_for_vulnerability(finding.file_path, finding.line_start)
-        enclosing = ctx.get("enclosing_symbol")
-        callers = [c.name for c in ctx.get("callers", [])]
+        with tracer.start_span(
+            "sentinel.node.plan_and_patch",
+            {
+                "finding.id": finding.id,
+                "security.cwe_id": finding.cwe_id or "UNKNOWN",
+                "agent.attempt": state.iteration + 1,
+            },
+        ):
+            state.add_log(f"🧠 Context retrieval: resolving callers for {finding.file_path}:{finding.line_start}")
+            ctx = self.symbol_graph.get_context_for_vulnerability(finding.file_path, finding.line_start)
+            enclosing = ctx.get("enclosing_symbol")
+            callers = [c.name for c in ctx.get("callers", [])]
 
-        # Grounding: Extract imports and driver context from target file (can be disabled via ablation)
-        file_imports = []
-        driver_context = None
-        if self.enable_grounding and target_file.exists():
-            try:
-                f_lines = target_file.read_text(encoding="utf-8").splitlines()
-                file_imports = [l.strip() for l in f_lines if l.startswith("import ") or l.startswith("from ")][:5]
-                if any("sqlite3" in l for l in file_imports):
-                    driver_context = "sqlite3 (parameter placeholder: '?', pass params as tuple: cursor.execute(sql, (param,)))"
-                elif any("psycopg" in l or "mysql" in l for l in file_imports):
-                    driver_context = "relational db (parameter placeholder: '%s')"
-            except Exception:
-                pass
+            # Grounding: Extract imports and driver context from target file (can be disabled via ablation)
+            file_imports = []
+            driver_context = None
+            if self.enable_grounding and target_file.exists():
+                try:
+                    f_lines = target_file.read_text(encoding="utf-8").splitlines()
+                    file_imports = [l.strip() for l in f_lines if l.startswith("import ") or l.startswith("from ")][:5]
+                    if any("sqlite3" in l for l in file_imports):
+                        driver_context = "sqlite3 (parameter placeholder: '?', pass params as tuple: cursor.execute(sql, (param,)))"
+                    elif any("psycopg" in l or "mysql" in l for l in file_imports):
+                        driver_context = "relational db (parameter placeholder: '%s')"
+                except Exception:
+                    pass
 
-        state.add_log(f"✍️ Synthesizing patch (Attempt {state.iteration + 1}/{state.max_iterations})...")
-        
-        patch_data = self.model_client.generate_patch(
-            vulnerability_message=finding.message,
-            cwe_id=finding.cwe_id,
-            code_snippet=finding.code_snippet,
-            enclosing_symbol_name=enclosing.name if enclosing else None,
-            callers=callers,
-            test_failure_trace=state.last_test_error,
-            driver_context=driver_context,
-            file_imports=file_imports,
-        )
+            state.add_log(f"✍️ Synthesizing patch (Attempt {state.iteration + 1}/{state.max_iterations})...")
+            
+            patch_data = self.model_client.generate_patch(
+                vulnerability_message=finding.message,
+                cwe_id=finding.cwe_id,
+                code_snippet=finding.code_snippet,
+                enclosing_symbol_name=enclosing.name if enclosing else None,
+                callers=callers,
+                test_failure_trace=state.last_test_error,
+                driver_context=driver_context,
+                file_imports=file_imports,
+            )
 
-        target_code = patch_data.get("target_code", "")
-        replacement_code = patch_data.get("replacement_code", "")
+            target_code = patch_data.get("target_code", "")
+            replacement_code = patch_data.get("replacement_code", "")
 
-        success, diff = self.patch_engine.apply_replacement(target_file, target_code, replacement_code)
+            success, diff = self.patch_engine.apply_replacement(target_file, target_code, replacement_code)
 
-        if success:
-            finding.suggested_fix_diff = diff
-            state.applied_diffs.append(diff)
-            state.add_log(f"✨ Applied patch to {finding.file_path}. Unified diff generated.")
-        else:
-            state.add_log(f"⚠️ Failed to apply replacement to {finding.file_path}: {diff}")
+            if success:
+                finding.suggested_fix_diff = diff
+                state.applied_diffs.append(diff)
+                state.add_log(f"✨ Applied patch to {finding.file_path}. Unified diff generated.")
+            else:
+                state.add_log(f"⚠️ Failed to apply replacement to {finding.file_path}: {diff}")
 
-        state.status = "TESTING"
-        return {
-            "applied_diffs": state.applied_diffs,
-            "status": state.status,
-            "logs": state.logs,
-        }
+            state.status = "TESTING"
+            return {
+                "applied_diffs": state.applied_diffs,
+                "status": state.status,
+                "logs": state.logs,
+            }
 
     def node_verify_in_sandbox(self, state: AgentState) -> Dict[str, Any]:
         repo_path = Path(state.repository_path).resolve()
         finding = state.findings[state.current_finding_index]
-        state.add_log("🧪 Executing test suite in sandbox verification runner...")
+        with tracer.start_span(
+            "sentinel.node.verify_in_sandbox",
+            {
+                "finding.id": finding.id,
+                "security.cwe_id": finding.cwe_id or "UNKNOWN",
+                "agent.attempt": state.iteration + 1,
+            },
+        ):
+            state.add_log("🧪 Executing test suite in sandbox verification runner...")
 
-        result = self.test_runner.run_tests(repo_path)
-        finding.test_stdout = result.stdout
+            result = self.test_runner.run_tests(repo_path)
+            finding.test_stdout = result.stdout
 
-        if result.passed:
-            # Security Gate: Re-scan target file with Bandit / AST scanner to confirm vulnerability was eliminated
-            post_scan = self.scanner.scan_directory(repo_path)
-            matching_findings = [
-                f for f in post_scan.findings 
-                if f.file_path == finding.file_path and (f.check_id == finding.check_id or (f.cwe_id == finding.cwe_id and f.severity in (Severity.CRITICAL, Severity.HIGH)))
-            ]
-            if matching_findings:
+            if result.passed:
+                # Security Gate: Re-scan target file with Bandit / AST scanner to confirm vulnerability was eliminated
+                with tracer.start_span(
+                    "sentinel.security_gate",
+                    {"finding.id": finding.id, "security.cwe_id": finding.cwe_id or "UNKNOWN"},
+                ) as gate_span:
+                    post_scan = self.scanner.scan_directory(repo_path)
+                    matching_findings = [
+                        f for f in post_scan.findings 
+                        if f.file_path == finding.file_path and (f.check_id == finding.check_id or (f.cwe_id == finding.cwe_id and f.severity in (Severity.CRITICAL, Severity.HIGH)))
+                    ]
+                    gate_span.set_attribute("security_gate.passed", len(matching_findings) == 0)
+                if matching_findings:
+                    state.iteration += 1
+                    state.last_test_error = f"Security Gate Failed: Vulnerability {finding.check_id} ({finding.cwe_id}) still detected by static analyzer on line {matching_findings[0].line_start}."
+                    state.add_log(f"⚠️ Security Gate REJECTED patch on Attempt {state.iteration}: {finding.check_id} still present in static analysis.")
+                    self.patch_engine.rollback_file(repo_path / finding.file_path)
+                    if state.iteration >= state.max_iterations:
+                        state.add_log(f"🛑 Max self-healing iterations reached for [{finding.id}]. Marking FAILED.")
+                        finding.status = FindingStatus.FAILED
+                        finding.iterations_taken = state.iteration
+                        state.current_finding_index += 1
+                else:
+                    state.add_log(f"✅ Sandbox verification & Security Gate PASSED in {result.duration_ms}ms! Zero regressions.")
+                    finding.status = FindingStatus.RESOLVED
+                    finding.iterations_taken = state.iteration + 1
+                    state.current_finding_index += 1
+                    state.last_test_error = None
+            else:
                 state.iteration += 1
-                state.last_test_error = f"Security Gate Failed: Vulnerability {finding.check_id} ({finding.cwe_id}) still detected by static analyzer on line {matching_findings[0].line_start}."
-                state.add_log(f"⚠️ Security Gate REJECTED patch on Attempt {state.iteration}: {finding.check_id} still present in static analysis.")
+                state.last_test_error = result.error_summary
+                state.add_log(f"❌ Tests FAILED on Attempt {state.iteration}: {result.error_summary}")
+
+                # Roll back failed patch so the next self-healing attempt starts from clean state
                 self.patch_engine.rollback_file(repo_path / finding.file_path)
+
                 if state.iteration >= state.max_iterations:
                     state.add_log(f"🛑 Max self-healing iterations reached for [{finding.id}]. Marking FAILED.")
                     finding.status = FindingStatus.FAILED
                     finding.iterations_taken = state.iteration
                     state.current_finding_index += 1
-            else:
-                state.add_log(f"✅ Sandbox verification & Security Gate PASSED in {result.duration_ms}ms! Zero regressions.")
-                finding.status = FindingStatus.RESOLVED
-                finding.iterations_taken = state.iteration + 1
-                state.current_finding_index += 1
-                state.last_test_error = None
-        else:
-            state.iteration += 1
-            state.last_test_error = result.error_summary
-            state.add_log(f"❌ Tests FAILED on Attempt {state.iteration}: {result.error_summary}")
 
-            # Roll back failed patch so the next self-healing attempt starts from clean state
-            self.patch_engine.rollback_file(repo_path / finding.file_path)
-
-            if state.iteration >= state.max_iterations:
-                state.add_log(f"🛑 Max self-healing iterations reached for [{finding.id}]. Marking FAILED.")
-                finding.status = FindingStatus.FAILED
-                finding.iterations_taken = state.iteration
-                state.current_finding_index += 1
-
-        return {
-            "findings": state.findings,
-            "current_finding_index": state.current_finding_index,
-            "iteration": state.iteration,
-            "last_test_error": state.last_test_error,
-            "logs": state.logs,
-        }
+            return {
+                "findings": state.findings,
+                "current_finding_index": state.current_finding_index,
+                "iteration": state.iteration,
+                "last_test_error": state.last_test_error,
+                "logs": state.logs,
+            }
 
     def route_after_verify(self, state: AgentState) -> str:
         # If the finding was marked resolved or failed, current_finding_index was incremented

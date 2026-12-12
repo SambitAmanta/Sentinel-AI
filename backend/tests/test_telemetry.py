@@ -16,6 +16,10 @@ def test_telemetry_recording(tmp_path):
         iterations=1,
         sandbox_time_ms=950.0,
         status="COMPLETED",
+        input_tokens=120,
+        output_tokens=64,
+        tokens_per_sec=48.5,
+        trace_id="abc123",
     )
 
     summary = tracker.get_summary()
@@ -23,4 +27,6 @@ def test_telemetry_recording(tmp_path):
     assert summary["resolution_rate"] == 100.0
     assert summary["total_vulnerabilities_fixed"] == 2
     assert summary["mean_duration_ms"] == 1250.0
+    assert summary["total_input_tokens"] == 120
+    assert summary["total_output_tokens"] == 64
 

@@ -28,3 +28,22 @@ async def test_mcp_scan_repository_tool():
     data = res.structured_content.get("result", {})
     assert data["total_findings"] >= 1
     assert data["findings"][0]["cwe_id"] == "CWE-89"
+
+@pytest.mark.asyncio
+async def test_mcp_get_symbol_callers_nested_repo(tmp_path):
+    sub = tmp_path / "pkg"
+    sub.mkdir()
+    db_file = sub / "db.py"
+    db_file.write_text("def fetch_user(uid):\n    return uid\n", encoding="utf-8")
+    api_file = tmp_path / "handler.py"
+    api_file.write_text("from pkg.db import fetch_user\ndef handle_req():\n    return fetch_user('1')\n", encoding="utf-8")
+
+    res = await server.call_tool(
+        "get_symbol_callers",
+        {"file_path": str(db_file), "line_number": 2, "repo_path": str(tmp_path)},
+    )
+    assert not res.is_error
+    data = res.structured_content.get("result", {})
+    assert data["enclosing_symbol"] == "fetch_user"
+    assert data["enclosing_kind"] == "function"
+    assert "handle_req" in data["callers"]

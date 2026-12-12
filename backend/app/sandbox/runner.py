@@ -1,12 +1,14 @@
 """Isolated subprocess test execution runner with environment scrub and timeout containment."""
 import logging
 import os
+import signal
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Dict
+from app.observability import tracer
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +37,14 @@ class TestRunner:
         if pytest_executable:
             self.pytest_exec = pytest_executable
         else:
-            venv_pytest = Path(sys.prefix) / "Scripts" / "pytest.exe"
-            self.pytest_exec = str(venv_pytest) if venv_pytest.exists() else "pytest"
+            win_pytest = Path(sys.prefix) / "Scripts" / "pytest.exe"
+            posix_pytest = Path(sys.prefix) / "bin" / "pytest"
+            if win_pytest.exists():
+                self.pytest_exec = str(win_pytest)
+            elif posix_pytest.exists():
+                self.pytest_exec = str(posix_pytest)
+            else:
+                self.pytest_exec = "pytest"
 
         # Initialize optional Docker container runner
         try:
@@ -81,14 +89,17 @@ class TestRunner:
         proc = None
 
         try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(target_path),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=env,
-            )
+            popen_kwargs: Dict = {
+                "cwd": str(target_path),
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "env": env,
+            }
+            if os.name != "nt":
+                popen_kwargs["start_new_session"] = True
+
+            proc = subprocess.Popen(cmd, **popen_kwargs)
             stdout, stderr = proc.communicate(timeout=self.timeout_seconds)
             duration = (time.time() - start) * 1000
             passed = proc.returncode == 0
@@ -97,6 +108,13 @@ class TestRunner:
             if not passed:
                 error_summary = self._extract_failure_reason(stdout)
 
+            tracer.record_sandbox_span(
+                repo_path=str(target_path),
+                passed=passed,
+                duration_ms=duration,
+                returncode=proc.returncode,
+                timed_out=False,
+            )
             return TestRunResult(
                 passed=passed,
                 returncode=proc.returncode,
@@ -109,17 +127,31 @@ class TestRunner:
 
         except subprocess.TimeoutExpired:
             duration = (time.time() - start) * 1000
-            # Kill process tree on Windows
+            # Terminate process tree cleanly on both Windows and POSIX
             if proc:
                 try:
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                        capture_output=True,
-                        timeout=5,
-                    )
+                    if os.name == "nt":
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            capture_output=True,
+                            timeout=5,
+                        )
+                    else:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                 except Exception:
                     proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
 
+            tracer.record_sandbox_span(
+                repo_path=str(target_path),
+                passed=False,
+                duration_ms=duration,
+                returncode=-1,
+                timed_out=True,
+            )
             return TestRunResult(
                 passed=False,
                 returncode=-1,
@@ -131,6 +163,13 @@ class TestRunner:
             )
         except Exception as e:
             duration = (time.time() - start) * 1000
+            tracer.record_sandbox_span(
+                repo_path=str(target_path),
+                passed=False,
+                duration_ms=duration,
+                returncode=-2,
+                timed_out=False,
+            )
             return TestRunResult(
                 passed=False,
                 returncode=-2,
