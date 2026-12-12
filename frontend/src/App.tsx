@@ -4,9 +4,12 @@ import { VulnerabilityList } from './components/VulnerabilityList';
 import { DiffViewer } from './components/DiffViewer';
 import { ReasoningStream } from './components/ReasoningStream';
 import { useAuditStream } from './hooks/useAuditStream';
+import type { AgentMode } from './types/audit';
 
 export const App: React.FC = () => {
   const [repoPath, setRepoPath] = useState('eval/scenarios/py_sql_injection');
+  const [agentMode, setAgentMode] = useState<AgentMode>('graph');
+  const [enableRag, setEnableRag] = useState(true);
   const {
     status,
     logs,
@@ -17,7 +20,7 @@ export const App: React.FC = () => {
   } = useAuditStream();
 
   const handleStart = () => {
-    startAudit(repoPath);
+    startAudit(repoPath, { agentMode, enableRag });
   };
 
   return (
@@ -26,6 +29,10 @@ export const App: React.FC = () => {
       <Header
         repoPath={repoPath}
         setRepoPath={setRepoPath}
+        agentMode={agentMode}
+        setAgentMode={setAgentMode}
+        enableRag={enableRag}
+        setEnableRag={setEnableRag}
         status={status}
         onStartAudit={handleStart}
       />
