@@ -1,5 +1,17 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
-import type { VulnerabilityFinding, AgentStateStatus, StreamEvent } from '../types/audit';
+import type {
+  VulnerabilityFinding,
+  AgentStateStatus,
+  AgentMode,
+  StreamEvent,
+  TraceSpan,
+  TraceStats,
+} from '../types/audit';
+
+export interface StartAuditOptions {
+  agentMode?: AgentMode;
+  enableRag?: boolean;
+}
 
 export function useAuditStream() {
   const [status, setStatus] = useState<AgentStateStatus>('IDLE');
@@ -8,17 +20,41 @@ export function useAuditStream() {
   const [diffs, setDiffs] = useState<string[]>([]);
   const [selectedFinding, setSelectedFinding] = useState<VulnerabilityFinding | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [traceId, setTraceId] = useState<string | null>(null);
+  const [traceSpans, setTraceSpans] = useState<TraceSpan[]>([]);
+  const [traceStats, setTraceStats] = useState<TraceStats | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const eventSourceRef = useRef<EventSource | null>(null);
 
-  const startAudit = useCallback(async (repoPath: string) => {
-    // Reset state
+  const fetchTraces = useCallback(async (targetTraceId?: string | null) => {
+    try {
+      const url = targetTraceId
+        ? `/api/telemetry/traces?trace_id=${encodeURIComponent(targetTraceId)}`
+        : '/api/telemetry/traces';
+      const res = await fetch(url);
+      if (!res.ok) return;
+      const data = await res.json();
+      setTraceSpans(data.spans || []);
+      if (data.stats) {
+        setTraceStats(data.stats);
+      }
+    } catch {
+      // ignore offline trace polling error
+    }
+  }, []);
+
+  const startAudit = useCallback(async (repoPath: string, options: StartAuditOptions = {}) => {
+    const { agentMode = 'graph', enableRag = true } = options;
+
     setStatus('STARTED');
-    setLogs([`🚀 Initializing audit session for target: ${repoPath}...`]);
+    setLogs([`🚀 Initializing audit session [${agentMode} | RAG=${enableRag ? 'ON' : 'OFF'}]: ${repoPath}...`]);
     setFindings([]);
     setDiffs([]);
     setSelectedFinding(null);
+    setTraceId(null);
+    setTraceSpans([]);
+    setTraceStats(null);
     setError(null);
 
     if (eventSourceRef.current) {
@@ -29,7 +65,11 @@ export function useAuditStream() {
       const res = await fetch('/api/audit/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repository_path: repoPath }),
+        body: JSON.stringify({
+          repository_path: repoPath,
+          agent_mode: agentMode,
+          enable_rag: enableRag,
+        }),
       });
 
       if (!res.ok) {
@@ -41,20 +81,43 @@ export function useAuditStream() {
       setSessionId(newSessionId);
       setStatus('SCANNING');
 
-      // Connect EventSource to stream
       const es = new EventSource(`/api/audit/stream/${newSessionId}`);
       eventSourceRef.current = es;
+
+      const handleCompleted = (payload: StreamEvent) => {
+        setStatus('COMPLETED');
+        if (payload.findings) {
+          setFindings(payload.findings);
+          if (payload.findings.length > 0) {
+            setSelectedFinding(payload.findings[0]);
+          }
+        }
+        if (payload.diffs) {
+          setDiffs(payload.diffs);
+        }
+        if (payload.trace_id) {
+          setTraceId(payload.trace_id);
+          void fetchTraces(payload.trace_id);
+        }
+        if (payload.trace_stats) {
+          setTraceStats(payload.trace_stats);
+        }
+        es.close();
+      };
 
       es.onmessage = (event) => {
         try {
           const payload: StreamEvent = JSON.parse(event.data);
-          handleStreamPayload(payload);
+          if (payload.type === 'log' && payload.message) {
+            setLogs((prev) => [...prev, payload.message!]);
+          } else if (payload.type === 'completed') {
+            handleCompleted(payload);
+          }
         } catch {
           // ignore non-json keepalive
         }
       };
 
-      // Custom event listeners matching FastAPI SSE event types
       es.addEventListener('log', (event: MessageEvent) => {
         try {
           const payload: StreamEvent = JSON.parse(event.data);
@@ -83,17 +146,7 @@ export function useAuditStream() {
       es.addEventListener('completed', (event: MessageEvent) => {
         try {
           const payload: StreamEvent = JSON.parse(event.data);
-          setStatus('COMPLETED');
-          if (payload.findings) {
-            setFindings(payload.findings);
-            if (payload.findings.length > 0) {
-              setSelectedFinding(payload.findings[0]);
-            }
-          }
-          if (payload.diffs) {
-            setDiffs(payload.diffs);
-          }
-          es.close();
+          handleCompleted(payload);
         } catch {
           // fallback
         }
@@ -110,25 +163,7 @@ export function useAuditStream() {
       setStatus('FAILED');
       setLogs((prev) => [...prev, `❌ Error: ${msg}`]);
     }
-  }, []);
-
-  const handleStreamPayload = (payload: StreamEvent) => {
-    if (payload.type === 'log' && payload.message) {
-      setLogs((prev) => [...prev, payload.message!]);
-    } else if (payload.type === 'completed') {
-      setStatus('COMPLETED');
-      if (payload.findings) {
-        setFindings(payload.findings);
-        if (payload.findings.length > 0) {
-          setSelectedFinding(payload.findings[0]);
-        }
-      }
-      if (payload.diffs) {
-        setDiffs(payload.diffs);
-      }
-      eventSourceRef.current?.close();
-    }
-  };
+  }, [fetchTraces]);
 
   useEffect(() => {
     return () => {
@@ -144,8 +179,11 @@ export function useAuditStream() {
     selectedFinding,
     setSelectedFinding,
     sessionId,
+    traceId,
+    traceSpans,
+    traceStats,
+    fetchTraces,
     error,
     startAudit,
   };
 }
-

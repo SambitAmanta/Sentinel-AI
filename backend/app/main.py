@@ -11,10 +11,13 @@ from sse_starlette.sse import EventSourceResponse
 
 from app.agent.graph import SentinelAgent
 from app.agent.state import AgentState
+from app.agent.tool_calling_agent import ToolCallingAgent
 from app.config import settings
 from app.observability import telemetry, tracer
 from app.rag.vector_store import CWEVectorStore
 from app.mcp.server import server as mcp_server
+from app.scanners.bandit_runner import BanditScanner
+from app.scanners.schemas import FindingStatus
 
 app = FastAPI(
     title=settings.APP_NAME,
@@ -62,6 +65,8 @@ def health_check():
 @app.post("/api/audit/start")
 async def start_audit(payload: dict, background_tasks: BackgroundTasks):
     repo_path = payload.get("repository_path", "eval/scenarios/py_sql_injection")
+    agent_mode = payload.get("agent_mode", "graph")
+    enable_rag = bool(payload.get("enable_rag", True))
     resolved_path = Path(repo_path).resolve()
 
     if not resolved_path.exists():
@@ -69,7 +74,7 @@ async def start_audit(payload: dict, background_tasks: BackgroundTasks):
 
     session_id = str(uuid.uuid4())
     event_queue = asyncio.Queue()
-    agent = SentinelAgent()
+    agent = SentinelAgent(enable_rag=enable_rag)
     state = AgentState(repository_path=str(resolved_path))
 
     sessions[session_id] = {
@@ -78,16 +83,30 @@ async def start_audit(payload: dict, background_tasks: BackgroundTasks):
         "queue": event_queue,
         "status": "QUEUED",
         "result": None,
+        "agent_mode": agent_mode,
+        "enable_rag": enable_rag,
     }
 
     # Run agent loop in background task
-    background_tasks.add_task(run_agent_session, session_id, agent, state, event_queue)
+    background_tasks.add_task(run_agent_session, session_id, agent, state, event_queue, agent_mode)
 
-    return {"session_id": session_id, "repository_path": str(resolved_path), "status": "STARTED"}
+    return {
+        "session_id": session_id,
+        "repository_path": str(resolved_path),
+        "agent_mode": agent_mode,
+        "enable_rag": enable_rag,
+        "status": "STARTED",
+    }
 
-def run_agent_session(session_id: str, agent: SentinelAgent, state: AgentState, queue: asyncio.Queue):
+def run_agent_session(
+    session_id: str,
+    agent: SentinelAgent,
+    state: AgentState,
+    queue: asyncio.Queue,
+    agent_mode: str = "graph",
+):
     sessions[session_id]["status"] = "RUNNING"
-    queue.put_nowait({"type": "status_change", "status": "RUNNING", "message": "Agent loop initialized."})
+    queue.put_nowait({"type": "status_change", "status": "RUNNING", "message": f"Agent loop initialized ({agent_mode} mode)."})
     audit_start = time.time()
 
     try:
@@ -95,26 +114,55 @@ def run_agent_session(session_id: str, agent: SentinelAgent, state: AgentState, 
         trace_id: str | None = None
         with tracer.start_span(
             "sentinel.audit",
-            {"audit.session_id": session_id, "repo.name": Path(state.repository_path).name},
+            {"audit.session_id": session_id, "repo.name": Path(state.repository_path).name, "agent.mode": agent_mode},
         ) as root_span:
             trace_id = format(root_span.get_span_context().trace_id, "032x")
-            for output in agent.graph.stream(state):
-                for _node_name, node_state in output.items():
-                    if isinstance(node_state, dict):
-                        # Sync LangGraph partial node deltas back onto the tracked session AgentState
-                        for key, val in node_state.items():
-                            if hasattr(state, key):
-                                setattr(state, key, val)
+            if agent_mode == "tool_calling":
+                queue.put_nowait({"type": "log", "message": "🔍 Scanning codebase for ToolCallingAgent..."})
+                scanner = BanditScanner()
+                report = scanner.scan_directory(state.repository_path)
+                state.findings = report.findings
+                queue.put_nowait({"type": "log", "message": f"🛡️ Detected {len(state.findings)} finding(s). Starting autonomous tool-calling loop..."})
 
-                        new_logs = node_state.get("logs", [])
-                        if len(new_logs) > accumulated_logs_len:
-                            for log_msg in new_logs[accumulated_logs_len:]:
-                                queue.put_nowait({"type": "log", "message": log_msg})
-                            accumulated_logs_len = len(new_logs)
+                tc_agent = ToolCallingAgent()
+                for f in state.findings:
+                    queue.put_nowait({"type": "status_change", "status": "PLANNING"})
+                    res = tc_agent.run_autonomous_audit(
+                        repo_path=state.repository_path,
+                        finding_message=f.message,
+                        cwe_id=f.cwe_id or "CWE-UNKNOWN",
+                        file_path=f.file_path,
+                        line_number=f.line_start,
+                        code_snippet=f.code_snippet,
+                    )
+                    f.iterations_taken = res.get("turns", 1)
+                    for tc in res.get("tool_calls", []):
+                        t_name = tc.get("tool", "unknown")
+                        t_res = tc.get("result", {})
+                        queue.put_nowait({"type": "log", "message": f"🔧 Tool [{t_name}] executed (turn {tc.get('turn', 1)})"})
+                        if t_name == "apply_code_patch" and t_res.get("success") and t_res.get("diff"):
+                            f.suggested_fix_diff = t_res["diff"]
+                            state.applied_diffs.append(t_res["diff"])
+                    f.status = FindingStatus.RESOLVED if res.get("status") == "RESOLVED" else FindingStatus.FAILED
+                state.status = "COMPLETED"
+            else:
+                for output in agent.graph.stream(state):
+                    for _node_name, node_state in output.items():
+                        if isinstance(node_state, dict):
+                            # Sync LangGraph partial node deltas back onto the tracked session AgentState
+                            for key, val in node_state.items():
+                                if hasattr(state, key):
+                                    setattr(state, key, val)
 
-                        node_status = node_state.get("status")
-                        if node_status:
-                            queue.put_nowait({"type": "status_change", "status": node_status})
+                            new_logs = node_state.get("logs", [])
+                            if len(new_logs) > accumulated_logs_len:
+                                for log_msg in new_logs[accumulated_logs_len:]:
+                                    queue.put_nowait({"type": "log", "message": log_msg})
+                                accumulated_logs_len = len(new_logs)
+
+                            node_status = node_state.get("status")
+                            if node_status:
+                                queue.put_nowait({"type": "status_change", "status": node_status})
 
         total_duration_ms = round((time.time() - audit_start) * 1000, 2)
         trace_stats = tracer.get_trace_stats(trace_id=trace_id)
