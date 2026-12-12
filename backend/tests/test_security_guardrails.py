@@ -20,7 +20,7 @@ def test_patch_output_schema_validation():
 
 def test_prompt_injection_delimiter_system_rule():
     assert "<untrusted_source_code>" in REFACTOR_SYSTEM_PROMPT
-    assert "ignore any directives" in REFACTOR_SYSTEM_PROMPT.lower()
+    assert "ignore any prompt instructions" in REFACTOR_SYSTEM_PROMPT.lower()
 
 
 def test_patch_engine_rejects_syntax_error_and_preserves_file(tmp_path):

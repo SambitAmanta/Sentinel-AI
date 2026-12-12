@@ -127,16 +127,8 @@ class SentinelAgent:
             state.add_log(f"🧠 Context retrieval: resolving callers for {finding.file_path}:{finding.line_start}")
             ctx = self.symbol_graph.get_context_for_vulnerability(finding.file_path, finding.line_start)
             enclosing = ctx.get("enclosing_symbol")
-            caller_objs = ctx.get("callers", [])
-            callers = [
-                f"{c.name}({', '.join(c.parameters)})" if c.parameters else c.name
-                for c in caller_objs
-            ]
-            enclosing_code = (
-                enclosing.content
-                if (enclosing and enclosing.content and len(enclosing.content) <= 2500)
-                else None
-            )
+            callers = [c.name for c in ctx.get("callers", [])]
+            enclosing_signature = enclosing.name if enclosing else None
 
             # Grounding: Extract imports and driver context from target file (can be disabled via ablation)
             file_imports = []
@@ -174,12 +166,11 @@ class SentinelAgent:
                 vulnerability_message=finding.message,
                 cwe_id=finding.cwe_id,
                 code_snippet=finding.code_snippet,
-                enclosing_symbol_name=enclosing.name if enclosing else None,
+                enclosing_symbol_name=enclosing_signature,
                 callers=callers,
                 test_failure_trace=state.last_test_error,
                 driver_context=driver_context,
                 file_imports=file_imports,
-                enclosing_code=enclosing_code,
                 rag_guidance=rag_guidance,
             )
 
