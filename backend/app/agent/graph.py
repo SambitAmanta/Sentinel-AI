@@ -191,13 +191,16 @@ class SentinelAgent:
             if success:
                 finding.suggested_fix_diff = diff
                 state.applied_diffs.append(diff)
+                state.last_patch_error = None
                 state.add_log(f"✨ Applied patch to {finding.file_path}. Unified diff generated.")
             else:
+                state.last_patch_error = diff
                 state.add_log(f"⚠️ Failed to apply replacement to {finding.file_path}: {diff}")
 
             state.status = "TESTING"
             return {
                 "applied_diffs": state.applied_diffs,
+                "last_patch_error": state.last_patch_error,
                 "status": state.status,
                 "logs": state.logs,
             }
@@ -213,6 +216,27 @@ class SentinelAgent:
                 "agent.attempt": state.iteration + 1,
             },
         ):
+            if state.last_patch_error:
+                state.iteration += 1
+                state.last_test_error = (
+                    f"Patch Engine rejected patch before test execution: {state.last_patch_error}. "
+                    "Ensure target_code matches the verbatim source lines and replacement_code is syntactically valid Python."
+                )
+                state.add_log(f"❌ Patch validation FAILED on Attempt {state.iteration}: {state.last_patch_error}")
+                if state.iteration >= state.max_iterations:
+                    state.add_log(f"🛑 Max self-healing iterations reached for [{finding.id}]. Marking FAILED.")
+                    finding.status = FindingStatus.FAILED
+                    finding.iterations_taken = state.iteration
+                    state.current_finding_index += 1
+                return {
+                    "findings": state.findings,
+                    "current_finding_index": state.current_finding_index,
+                    "iteration": state.iteration,
+                    "last_test_error": state.last_test_error,
+                    "last_patch_error": None,
+                    "logs": state.logs,
+                }
+
             state.add_log("🧪 Executing test suite in sandbox verification runner...")
 
             result = self.test_runner.run_tests(repo_path)
