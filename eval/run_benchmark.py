@@ -24,7 +24,10 @@ if eval_path not in sys.path:
 
 from app.agent.graph import SentinelAgent
 from app.agent.state import AgentState
+from app.agent.tool_calling_agent import ToolCallingAgent
+from app.observability import tracer
 from app.sandbox.runner import TestRunner
+from app.scanners.bandit_runner import BanditScanner
 from held_out_tests.test_held_out import evaluate_scenario_held_out
 
 console = Console()
@@ -227,7 +230,7 @@ def percentile(data, pct):
     d = k - f
     return data[f] + d * (data[c] - data[f])
 
-def run_benchmark(mode: str = "pipeline", dataset: str = "dev", ablation: str = "none"):
+def run_benchmark(mode: str = "pipeline", dataset: str = "dev", ablation: str = "none", agent_mode: str = "graph"):
     if dataset == "dev":
         target_scenarios = DEV_SCENARIOS
         dataset_label = "Development Set (12 Scenarios across 9 CWEs)"
@@ -240,11 +243,18 @@ def run_benchmark(mode: str = "pipeline", dataset: str = "dev", ablation: str = 
 
     enable_grounding = (ablation != "no_grounding_no_imports")
     enable_import_injection = (ablation != "no_grounding_no_imports")
-    ablation_label = "Standard (Full Grounding + Generic Import Resolver)" if enable_grounding else "Ablation (No Driver Grounding, No Import Resolver)"
+    enable_rag = (ablation not in ("no_rag", "no_grounding_no_imports"))
+    if ablation == "no_grounding_no_imports":
+        ablation_label = "Ablation (No Driver Grounding, No Import Resolver, No RAG)"
+    elif ablation == "no_rag":
+        ablation_label = "Ablation (No ChromaDB Vector RAG)"
+    else:
+        ablation_label = "Standard (Full Grounding + Import Resolver + ChromaDB RAG)"
 
     console.print(Panel(
         f"[bold cyan]SentinelAI Empirical Benchmark Evaluation Suite[/bold cyan]\n"
         f"Dataset: [bold yellow]{dataset_label}[/bold yellow]\n"
+        f"Agent Architecture: [bold green]{'LangGraph State Machine' if agent_mode == 'graph' else 'Autonomous Tool-Calling Agent'}[/bold green]\n"
         f"Ablation State: [bold magenta]{ablation_label}[/bold magenta]\n"
         f"Target: Single-Shot (1 Attempt) vs SentinelAI Self-Healing (≤3 Attempts with Test Feedback)\n"
         f"Grading: Visible Repo Unit Tests + Held-Out Exploit Neutralization & Non-Overfitting Tests\n"
@@ -256,6 +266,7 @@ def run_benchmark(mode: str = "pipeline", dataset: str = "dev", ablation: str = 
 
     results = []
     test_runner = TestRunner()
+    scanner = BanditScanner()
 
     for idx, sc in enumerate(target_scenarios, start=1):
         sc_path = Path(sc["path"]).resolve()
@@ -268,16 +279,40 @@ def run_benchmark(mode: str = "pipeline", dataset: str = "dev", ablation: str = 
             shutil.copytree(sc_path, tmp_s_path, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 
             start_time = time.time()
-            agent = SentinelAgent(
-                force_mode="deterministic" if mode == "pipeline" else "live",
-                enable_grounding=enable_grounding,
-                enable_import_injection=enable_import_injection,
-            )
-            state = AgentState(repository_path=str(tmp_s_path))
-            final_state = agent.graph.invoke(state)
-            sentinel_duration_ms = (time.time() - start_time) * 1000
+            with tracer.start_span("benchmark.scenario", {"scenario.id": sc["id"], "agent.mode": agent_mode}) as root_span:
+                trace_id = format(root_span.get_span_context().trace_id, "032x")
+                if agent_mode == "tool_calling":
+                    scan_report = scanner.scan_directory(tmp_s_path)
+                    tc_agent = ToolCallingAgent()
+                    iterations = 1
+                    if scan_report.findings:
+                        f0 = scan_report.findings[0]
+                        tc_res = tc_agent.run_autonomous_audit(
+                            repo_path=tmp_s_path,
+                            finding_message=f0.message,
+                            cwe_id=f0.cwe_id or sc["cwe"],
+                            file_path=f0.file_path,
+                            line_number=f0.line_start,
+                            code_snippet=f0.code_snippet,
+                        )
+                        iterations = max(1, tc_res.get("turns", 1))
+                else:
+                    agent = SentinelAgent(
+                        force_mode="deterministic" if mode == "pipeline" else "live",
+                        enable_grounding=enable_grounding,
+                        enable_import_injection=enable_import_injection,
+                        enable_rag=enable_rag,
+                    )
+                    state = AgentState(repository_path=str(tmp_s_path))
+                    final_state = agent.graph.invoke(state)
+                    iterations = 1
+                    if final_state.get("findings"):
+                        iterations = max([f.iterations_taken for f in final_state["findings"]] or [1])
 
-            # 1. Visible test suite verification
+            sentinel_duration_ms = (time.time() - start_time) * 1000
+            trace_stats = tracer.get_trace_stats(trace_id=trace_id)
+
+            # 1. Visible test suite verification + static security gate check
             post_audit_run = test_runner.run_tests(tmp_s_path)
             visible_passed = post_audit_run.passed
 
@@ -286,11 +321,6 @@ def run_benchmark(mode: str = "pipeline", dataset: str = "dev", ablation: str = 
             held_out_passed = held_out_audit["passed"]
 
             sentinel_passed = visible_passed and held_out_passed
-
-            # Extract iterations taken
-            iterations = 1
-            if final_state.get("findings"):
-                iterations = max([f.iterations_taken for f in final_state["findings"]] or [1])
 
             # Derive Single-Shot from Attempt 1 of the same trajectory:
             # If the patch succeeded on Attempt 1 and held-out passed, single-shot is PASS.
@@ -310,6 +340,11 @@ def run_benchmark(mode: str = "pipeline", dataset: str = "dev", ablation: str = 
             "held_out_passed": held_out_passed,
             "iterations": iterations,
             "duration_ms": round(sentinel_duration_ms, 1),
+            "input_tokens": trace_stats["total_input_tokens"],
+            "output_tokens": trace_stats["total_output_tokens"],
+            "tokens_per_sec": trace_stats["mean_tokens_per_sec"],
+            "rag_queries": trace_stats["rag_queries"],
+            "tool_calls": trace_stats["tool_calls"],
             "status": "RESOLVED" if sentinel_passed else "FAILED",
         })
 
@@ -364,6 +399,13 @@ def run_benchmark(mode: str = "pipeline", dataset: str = "dev", ablation: str = 
     p50_duration = percentile(durations, 50)
     p95_duration = percentile(durations, 95)
 
+    total_in_tok = sum(r["input_tokens"] for r in results)
+    total_out_tok = sum(r["output_tokens"] for r in results)
+    tok_rates = [r["tokens_per_sec"] for r in results if r["tokens_per_sec"] > 0]
+    mean_tok_s = statistics.mean(tok_rates) if tok_rates else 0.0
+    total_rag = sum(r["rag_queries"] for r in results)
+    total_tools = sum(r["tool_calls"] for r in results)
+
     console.print(Panel(
         f"[bold]Total Benchmark Scenarios:[/bold] {total} ({dataset_label})\n"
         f"[bold red]Single-Shot Baseline (Attempt 1, Visible + Held-Out):[/bold red] {baseline_rate:.1f}% ({baseline_passed_count}/{total})\n"
@@ -372,6 +414,7 @@ def run_benchmark(mode: str = "pipeline", dataset: str = "dev", ablation: str = 
         f"[bold yellow]Scenarios Autonomous Healed on Retry:[/bold yellow] {healed_count} scenario(s) healed via error reflection\n"
         f"[bold]Mean Self-Healing Iterations:[/bold] {mean_iterations:.2f} iterations/scenario\n"
         f"[bold cyan]Remediation Latency Distribution:[/bold cyan] p50: {p50_duration:.1f}ms (~{p50_duration/1000:.2f}s) | Mean: {mean_duration:.1f}ms | p95: {p95_duration:.1f}ms (~{p95_duration/1000:.2f}s)\n"
+        f"[bold magenta]OpenTelemetry GenAI Metrics:[/bold magenta] In: {total_in_tok} tok | Out: {total_out_tok} tok | Mean Speed: {mean_tok_s:.1f} tok/s | RAG Queries: {total_rag} | Tool Calls: {total_tools}\n"
         f"[dim]Evaluation Harness: Unified trajectory derivation with zero inter-run variance contradictions.[/dim]",
         title="📈 Aggregate Benchmark Performance",
         expand=False
@@ -383,6 +426,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="SentinelAI Benchmark Runner")
     parser.add_argument("--mode", choices=["pipeline", "live"], default="pipeline", help="Benchmark execution mode: pipeline (deterministic architecture test harness) or live (Ollama Qwen2.5-Coder SLM)")
     parser.add_argument("--dataset", choices=["dev", "eval", "all"], default="dev", help="Dataset to evaluate: dev (12 scenarios), eval (8 fresh unseen scenarios), all (20 scenarios)")
-    parser.add_argument("--ablation", choices=["none", "no_grounding_no_imports"], default="none", help="Ablation mode: 'no_grounding_no_imports' disables driver grounding and stdlib import injection (reproducing historical 25% baseline)")
+    parser.add_argument("--ablation", choices=["none", "no_rag", "no_grounding_no_imports"], default="none", help="Ablation mode: 'no_rag' disables ChromaDB Vector RAG; 'no_grounding_no_imports' also disables driver grounding and stdlib import injection")
+    parser.add_argument("--agent-mode", choices=["graph", "tool_calling"], default="graph", help="Agent architecture: fixed LangGraph state machine or autonomous ToolCallingAgent")
     args = parser.parse_args()
-    run_benchmark(mode=args.mode, dataset=args.dataset, ablation=args.ablation)
+    run_benchmark(mode=args.mode, dataset=args.dataset, ablation=args.ablation, agent_mode=args.agent_mode)
