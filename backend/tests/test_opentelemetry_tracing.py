@@ -65,6 +65,7 @@ def test_end_to_end_audit_emits_linked_waterfall(tmp_path):
     assert "sentinel.test_audit" in span_names
     assert "sentinel.node.scan_and_index" in span_names
     assert "sentinel.node.plan_and_patch" in span_names
+    assert "sentinel.rag.retrieval" in span_names
     assert "sentinel.llm.inference" in span_names
     assert "sentinel.node.verify_in_sandbox" in span_names
     assert "sentinel.sandbox.execution" in span_names
@@ -72,5 +73,6 @@ def test_end_to_end_audit_emits_linked_waterfall(tmp_path):
 
     stats = tracer.get_trace_stats(trace_id=trace_id)
     assert stats["llm_calls"] >= 1
+    assert stats["rag_queries"] >= 1
     assert stats["sandbox_runs"] >= 1
     assert stats["sandbox_time_ms"] > 0.0

@@ -13,6 +13,7 @@ from app.scanners.schemas import FindingStatus, Severity
 from app.sandbox.patch_engine import PatchEngine
 from app.sandbox.runner import TestRunner
 from app.observability import tracer
+from app.rag.vector_store import CWEVectorStore
 
 logger = logging.getLogger(__name__)
 
@@ -26,14 +27,17 @@ class SentinelAgent:
         force_mode: str = None,
         enable_grounding: bool = True,
         enable_import_injection: bool = True,
+        enable_rag: bool = True,
     ):
         self.enable_grounding = enable_grounding
         self.enable_import_injection = enable_import_injection
+        self.enable_rag = enable_rag
         self.scanner = BanditScanner(bandit_executable=bandit_exec)
         self.symbol_graph = SymbolGraph()
         self.patch_engine = PatchEngine(enable_import_injection=enable_import_injection)
         self.test_runner = TestRunner(pytest_executable=pytest_exec)
         self.model_client = LocalModelClient(force_mode=force_mode)
+        self.vector_store = CWEVectorStore() if enable_rag else None
         self.graph = self._build_graph()
 
     def _build_graph(self):
@@ -123,7 +127,16 @@ class SentinelAgent:
             state.add_log(f"🧠 Context retrieval: resolving callers for {finding.file_path}:{finding.line_start}")
             ctx = self.symbol_graph.get_context_for_vulnerability(finding.file_path, finding.line_start)
             enclosing = ctx.get("enclosing_symbol")
-            callers = [c.name for c in ctx.get("callers", [])]
+            caller_objs = ctx.get("callers", [])
+            callers = [
+                f"{c.name}({', '.join(c.parameters)})" if c.parameters else c.name
+                for c in caller_objs
+            ]
+            enclosing_code = (
+                enclosing.content
+                if (enclosing and enclosing.content and len(enclosing.content) <= 2500)
+                else None
+            )
 
             # Grounding: Extract imports and driver context from target file (can be disabled via ablation)
             file_imports = []
@@ -139,6 +152,22 @@ class SentinelAgent:
                 except Exception:
                     pass
 
+            # Local Vector RAG: Retrieve CWE mitigation patterns from ChromaDB
+            rag_guidance = None
+            if self.enable_rag and self.vector_store:
+                rag_query = f"{finding.message}\n{finding.code_snippet[:300]}"
+                rag_items = self.vector_store.query_guidance(
+                    query=rag_query,
+                    cwe_id=finding.cwe_id,
+                    n_results=1,
+                )
+                if rag_items:
+                    rag_guidance = self.vector_store.format_guidance_for_prompt(rag_items)
+                    top_score = rag_items[0].get("relevance_score", 0.0)
+                    state.add_log(
+                        f"📚 Vector RAG retrieved {len(rag_items)} CWE mitigation pattern(s) (relevance: {top_score:.2f})."
+                    )
+
             state.add_log(f"✍️ Synthesizing patch (Attempt {state.iteration + 1}/{state.max_iterations})...")
             
             patch_data = self.model_client.generate_patch(
@@ -150,6 +179,8 @@ class SentinelAgent:
                 test_failure_trace=state.last_test_error,
                 driver_context=driver_context,
                 file_imports=file_imports,
+                enclosing_code=enclosing_code,
+                rag_guidance=rag_guidance,
             )
 
             target_code = patch_data.get("target_code", "")

@@ -72,6 +72,8 @@ class LocalModelClient:
         test_failure_trace: Optional[str] = None,
         driver_context: Optional[str] = None,
         file_imports: Optional[list] = None,
+        enclosing_code: Optional[str] = None,
+        rag_guidance: Optional[str] = None,
     ) -> Dict[str, str]:
         """Requests patch generation from local SLM or multi-turn synthesis engine."""
         
@@ -83,8 +85,16 @@ Callers across codebase: {', '.join(callers) if callers else 'None'}
             prompt += f"Execution Context / Driver: {driver_context}\n"
         if file_imports:
             prompt += f"File Imports: {', '.join(file_imports)}\n"
+        if rag_guidance:
+            prompt += f"\nSecurity Remediation Reference (Vector RAG):\n{rag_guidance}\n"
+        if enclosing_code and enclosing_code.strip() != code_snippet.strip():
+            prompt += f"""\nEnclosing Function Context:
+```python
+{enclosing_code}
+```
+"""
 
-        prompt += f"""Original Code:
+        prompt += f"""Target Vulnerable Snippet (replace lines matching this snippet verbatim):
 ```python
 {code_snippet}
 ```
