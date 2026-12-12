@@ -92,30 +92,38 @@ def run_agent_session(session_id: str, agent: SentinelAgent, state: AgentState, 
 
     try:
         accumulated_logs_len = 0
-        for output in agent.graph.stream(state):
-            for _node_name, node_state in output.items():
-                if isinstance(node_state, dict):
-                    # Sync LangGraph partial node deltas back onto the tracked session AgentState
-                    for key, val in node_state.items():
-                        if hasattr(state, key):
-                            setattr(state, key, val)
+        trace_id: str | None = None
+        with tracer.start_span(
+            "sentinel.audit",
+            {"audit.session_id": session_id, "repo.name": Path(state.repository_path).name},
+        ) as root_span:
+            trace_id = format(root_span.get_span_context().trace_id, "032x")
+            for output in agent.graph.stream(state):
+                for _node_name, node_state in output.items():
+                    if isinstance(node_state, dict):
+                        # Sync LangGraph partial node deltas back onto the tracked session AgentState
+                        for key, val in node_state.items():
+                            if hasattr(state, key):
+                                setattr(state, key, val)
 
-                    new_logs = node_state.get("logs", [])
-                    if len(new_logs) > accumulated_logs_len:
-                        for log_msg in new_logs[accumulated_logs_len:]:
-                            queue.put_nowait({"type": "log", "message": log_msg})
-                        accumulated_logs_len = len(new_logs)
+                        new_logs = node_state.get("logs", [])
+                        if len(new_logs) > accumulated_logs_len:
+                            for log_msg in new_logs[accumulated_logs_len:]:
+                                queue.put_nowait({"type": "log", "message": log_msg})
+                            accumulated_logs_len = len(new_logs)
 
-                    node_status = node_state.get("status")
-                    if node_status:
-                        queue.put_nowait({"type": "status_change", "status": node_status})
+                        node_status = node_state.get("status")
+                        if node_status:
+                            queue.put_nowait({"type": "status_change", "status": node_status})
 
         total_duration_ms = round((time.time() - audit_start) * 1000, 2)
+        trace_stats = tracer.get_trace_stats(trace_id=trace_id)
         sessions[session_id]["state"] = state
         sessions[session_id]["result"] = state
         sessions[session_id]["status"] = "COMPLETED"
+        sessions[session_id]["trace_id"] = trace_id
 
-        # Record run telemetry with actual execution metrics
+        # Record run telemetry with actual execution and OpenTelemetry GenAI metrics
         resolved_count = sum(1 for f in state.findings if f.status.value == "RESOLVED")
         total_iters = sum(max(1, f.iterations_taken) for f in state.findings) if state.findings else 1
         telemetry.record_run(
@@ -126,17 +134,23 @@ def run_agent_session(session_id: str, agent: SentinelAgent, state: AgentState, 
             detected=len(state.findings),
             resolved=resolved_count,
             iterations=total_iters,
-            sandbox_time_ms=0.0,
+            sandbox_time_ms=trace_stats["sandbox_time_ms"],
             status="COMPLETED",
+            input_tokens=trace_stats["total_input_tokens"],
+            output_tokens=trace_stats["total_output_tokens"],
+            tokens_per_sec=trace_stats["mean_tokens_per_sec"],
+            trace_id=trace_id,
         )
 
-        # Send completion event with findings and diffs
+        # Send completion event with findings, diffs, and trace metadata
         findings_json = [f.model_dump() for f in state.findings]
         queue.put_nowait({
             "type": "completed",
             "status": "COMPLETED",
             "findings": findings_json,
             "diffs": state.applied_diffs,
+            "trace_id": trace_id,
+            "trace_stats": trace_stats,
         })
 
     except Exception as e:
@@ -171,12 +185,15 @@ def get_telemetry_metrics():
     return telemetry.get_summary()
 
 @app.get("/api/telemetry/traces")
-def get_telemetry_traces():
+def get_telemetry_traces(trace_id: str | None = None):
     """Returns OpenTelemetry distributed trace waterfalls captured during agent executions."""
+    spans = tracer.get_waterfall_traces(trace_id=trace_id)
     return {
         "tracer": "sentinel.ai",
-        "total_spans": len(tracer.get_waterfall_traces()),
-        "spans": tracer.get_waterfall_traces()
+        "trace_id": trace_id,
+        "total_spans": len(spans),
+        "stats": tracer.get_trace_stats(trace_id=trace_id),
+        "spans": spans,
     }
 
 @app.post("/api/rag/query")
