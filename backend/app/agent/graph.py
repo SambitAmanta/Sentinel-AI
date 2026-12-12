@@ -13,6 +13,7 @@ from app.scanners.schemas import FindingStatus, Severity
 from app.sandbox.patch_engine import PatchEngine
 from app.sandbox.runner import TestRunner
 from app.observability import tracer
+from app.rag.vector_store import CWEVectorStore
 
 logger = logging.getLogger(__name__)
 
@@ -26,14 +27,17 @@ class SentinelAgent:
         force_mode: str = None,
         enable_grounding: bool = True,
         enable_import_injection: bool = True,
+        enable_rag: bool = True,
     ):
         self.enable_grounding = enable_grounding
         self.enable_import_injection = enable_import_injection
+        self.enable_rag = enable_rag
         self.scanner = BanditScanner(bandit_executable=bandit_exec)
         self.symbol_graph = SymbolGraph()
         self.patch_engine = PatchEngine(enable_import_injection=enable_import_injection)
         self.test_runner = TestRunner(pytest_executable=pytest_exec)
         self.model_client = LocalModelClient(force_mode=force_mode)
+        self.vector_store = CWEVectorStore() if enable_rag else None
         self.graph = self._build_graph()
 
     def _build_graph(self):
@@ -124,6 +128,7 @@ class SentinelAgent:
             ctx = self.symbol_graph.get_context_for_vulnerability(finding.file_path, finding.line_start)
             enclosing = ctx.get("enclosing_symbol")
             callers = [c.name for c in ctx.get("callers", [])]
+            enclosing_signature = enclosing.name if enclosing else None
 
             # Grounding: Extract imports and driver context from target file (can be disabled via ablation)
             file_imports = []
@@ -139,17 +144,34 @@ class SentinelAgent:
                 except Exception:
                     pass
 
+            # Local Vector RAG: Retrieve CWE mitigation patterns from ChromaDB
+            rag_guidance = None
+            if self.enable_rag and self.vector_store:
+                rag_query = f"{finding.message}\n{finding.code_snippet[:300]}"
+                rag_items = self.vector_store.query_guidance(
+                    query=rag_query,
+                    cwe_id=finding.cwe_id,
+                    n_results=1,
+                )
+                if rag_items:
+                    rag_guidance = self.vector_store.format_guidance_for_prompt(rag_items)
+                    top_score = rag_items[0].get("relevance_score", 0.0)
+                    state.add_log(
+                        f"📚 Vector RAG retrieved {len(rag_items)} CWE mitigation pattern(s) (relevance: {top_score:.2f})."
+                    )
+
             state.add_log(f"✍️ Synthesizing patch (Attempt {state.iteration + 1}/{state.max_iterations})...")
             
             patch_data = self.model_client.generate_patch(
                 vulnerability_message=finding.message,
                 cwe_id=finding.cwe_id,
                 code_snippet=finding.code_snippet,
-                enclosing_symbol_name=enclosing.name if enclosing else None,
+                enclosing_symbol_name=enclosing_signature,
                 callers=callers,
                 test_failure_trace=state.last_test_error,
                 driver_context=driver_context,
                 file_imports=file_imports,
+                rag_guidance=rag_guidance,
             )
 
             target_code = patch_data.get("target_code", "")
@@ -160,13 +182,16 @@ class SentinelAgent:
             if success:
                 finding.suggested_fix_diff = diff
                 state.applied_diffs.append(diff)
+                state.last_patch_error = None
                 state.add_log(f"✨ Applied patch to {finding.file_path}. Unified diff generated.")
             else:
+                state.last_patch_error = diff
                 state.add_log(f"⚠️ Failed to apply replacement to {finding.file_path}: {diff}")
 
             state.status = "TESTING"
             return {
                 "applied_diffs": state.applied_diffs,
+                "last_patch_error": state.last_patch_error,
                 "status": state.status,
                 "logs": state.logs,
             }
@@ -182,6 +207,27 @@ class SentinelAgent:
                 "agent.attempt": state.iteration + 1,
             },
         ):
+            if state.last_patch_error:
+                state.iteration += 1
+                state.last_test_error = (
+                    f"Patch Engine rejected patch before test execution: {state.last_patch_error}. "
+                    "Ensure target_code matches the verbatim source lines and replacement_code is syntactically valid Python."
+                )
+                state.add_log(f"❌ Patch validation FAILED on Attempt {state.iteration}: {state.last_patch_error}")
+                if state.iteration >= state.max_iterations:
+                    state.add_log(f"🛑 Max self-healing iterations reached for [{finding.id}]. Marking FAILED.")
+                    finding.status = FindingStatus.FAILED
+                    finding.iterations_taken = state.iteration
+                    state.current_finding_index += 1
+                return {
+                    "findings": state.findings,
+                    "current_finding_index": state.current_finding_index,
+                    "iteration": state.iteration,
+                    "last_test_error": state.last_test_error,
+                    "last_patch_error": None,
+                    "logs": state.logs,
+                }
+
             state.add_log("🧪 Executing test suite in sandbox verification runner...")
 
             result = self.test_runner.run_tests(repo_path)

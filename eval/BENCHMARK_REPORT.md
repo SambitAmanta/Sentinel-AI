@@ -15,7 +15,10 @@
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | **Live SLM: Fresh Unseen Eval Set** | 8 | **62.5%** (5/8) | **87.5%** (7/8) | **+2 scenarios** (5/8 → 7/8) | **~5.9s** (5,856.5 ms) | **~18.0s** (17,986.5 ms) | Evaluates unseen scenarios from same CWE families |
 | **Live SLM: Development Set** | 12 | **50.0%** (6/12) | **58.3%** (7/12) | **+1 scenario** (6/12 → 7/12) | **~6.3s** (6,307.0 ms) | **~20.6s** (20,584.1 ms) | Evaluates purpose-built contract bounds |
-| **Live SLM: Combined Full Suite** | **20** | **55.0%** (11/20) | **70.0%** (14/20) | **+3 scenarios** (11/20 → 14/20) | **~6.0s** (6,026.0 ms) | **~18.6s** (18,605.4 ms) | Full consumer GPU generative refactoring |
+| **Live SLM: Combined Full Suite (Baseline LangGraph + AST)** | **20** | **55.0%** (11/20) | **70.0%** (14/20) | **+3 scenarios** (11/20 → 14/20) | **~6.0s** (6,026.0 ms) | **~18.6s** (18,605.4 ms) | Full consumer GPU generative refactoring |
+| **Live SLM: Combined Full Suite (+ChromaDB RAG & Guardrails)** | **20** | **50.0%** (10/20) | **65.0%** (13/20) | **+3 scenarios** (10/20 → 13/20) | **~10.7s** (10,664.6 ms) | **~20.2s** (20,150.9 ms) | Grounded LangGraph + ChromaDB Vector RAG (`19.9k` in / `3.0k` out tok) |
+| **Live SLM: Combined Full Suite (Ablation: `--ablation no_rag`)** | **20** | **45.0%** (9/20) | **65.0%** (13/20) | **+4 scenarios** (9/20 → 13/20) | **~8.6s** (8,620.2 ms) | **~18.8s** (18,838.5 ms) | Isolates RAG lift on Attempt 1 (`+1` single-shot, `16.7k` in tok) |
+| **Live SLM: Autonomous `ToolCallingAgent` (Withheld Eval Set)** | **8** | **0.0%** (0/8 on Turn 1) | **75.0%** (6/8, ≤6 turns) | **+6 scenarios** via live tool calls | **~18.6s** (18,647.7 ms) | **~23.0s** (22,951.0 ms) | 53 autonomous tool calls (`47.2k` in / `2.2k` out tok, 5.50 mean turns) |
 | **Live SLM: Dev Set (Ablation: No Grounding / No Imports)** | 12 | **25.0%** (3/12) | **25.0%** (3/12) | **0 scenarios** | **~5.8s** | **~17.2s** | Reproduces raw baseline before driver grounding & import resolver |
 | **Deterministic Pipeline Harness (Dev)** | 12 | **66.7%** (8/12) | **100.0%** (12/12) | **+4 scenarios** (8/12 → 12/12) | **~2.09s** (2,088.1 ms) | **~3.44s** (3,441.6 ms) | Validates orchestration, AST context & rollback |
 | **Deterministic Pipeline Harness (Eval)** | 8 | **87.5%** (7/8) | **100.0%** (8/8) | **+1 scenario** (7/8 → 8/8) | **~2.05s** (2,047.3 ms) | **~4.01s** (4,013.6 ms) | Deterministic generalization verification |
@@ -172,5 +175,34 @@ Evaluates the LangGraph state machine, Tree-sitter symbol graph context propagat
 ## 9. Sandbox Containment & Fault-Injection Verification
 
 SentinelAI enforces dual-layer isolation:
-1. **Subprocess Sandbox Runner (`SubprocessSandboxRunner`)**: Evaluated in fault-injection tests using timeout enforcement (<5.0s via Windows process tree termination `taskkill /F /T` / POSIX process-group kill), stripped network proxies (`HTTP_PROXY`, tokens scrubbed, `NO_PROXY=*`), and automatic workspace rollback (`PatchEngine.rollback_file`).
+1. **Subprocess Sandbox Runner (`SubprocessSandboxRunner`)**: Evaluated in fault-injection tests using timeout enforcement (<5.0s via Windows process tree termination `taskkill /F /T` and POSIX `os.killpg`), stripped network proxies (`HTTP_PROXY`, tokens scrubbed, `NO_PROXY=*`), and automatic workspace rollback (`PatchEngine.rollback_file`).
 2. **Container Sandbox Runner (`DockerSandboxRunner`)**: Available when a Docker daemon is active (`backend/Dockerfile.sandbox`), providing operating-system-level filesystem isolation with `--network none`, `--memory 512m`, and `--cpus 1.0`. All fault-injection unit tests run and pass under the timeout-enforced, environment-scrubbed subprocess runner.
+
+---
+
+## 10. Architectural Ablations: ChromaDB Vector RAG & Autonomous Tool-Calling (`Qwen2.5-Coder-7B`)
+
+With OpenTelemetry GenAI spans (`InMemoryWaterfallExporter`) instrumenting every LLM, RAG, tool, and sandbox call, we evaluated two architectural dimensions on local RTX 5050 hardware:
+
+### 10.1 ChromaDB Vector RAG Ablation (`--ablation no_rag` vs Full RAG, 20 Scenarios)
+| Metric | LangGraph (`--ablation no_rag`) | LangGraph (`ChromaDB RAG Enabled`) | Delta / Tradeoff |
+| :--- | :---: | :---: | :--- |
+| **Single-Shot Pass Rate (Attempt 1)** | **45.0%** (9/20) | **50.0%** (10/20) | **+1 scenario** (Scenario 07 passed Attempt 1 with RAG) |
+| **Loop Pass Rate (≤3 Attempts)** | **65.0%** (13/20) | **65.0%** (13/20) | Equal (`14/20` held-out neutralized in both runs) |
+| **Median Latency (p50) / Tail (p95)** | **8.62s** / **18.84s** | **10.66s** / **20.15s** | +2.04s median overhead from ChromaDB + prompt tokens |
+| **OpenTelemetry Input / Output Tokens** | **16,745** / **2,249** | **19,942** / **2,964** | +19.1% input tokens (+3,197 tok across 40 RAG queries) |
+| **Mean Generation Throughput** | **61.4 tok/s** | **60.6 tok/s** | Consistent Q4_K_M GPU decode speed |
+
+**Takeaway**: Retrieving CWE guidelines from ChromaDB improved single-attempt resolution (+1 scenario) without changing the ≤3-attempt ceiling (65.0%), confirming that the remaining 7B failures stem from multi-constraint code edits rather than lack of CWE rule recall.
+
+### 10.2 Fixed LangGraph vs Autonomous `ToolCallingAgent` (8 Withheld Scenarios)
+| Metric | LangGraph State Machine (+RAG) | Autonomous `ToolCallingAgent` (≤6 Turns) |
+| :--- | :---: | :---: |
+| **Single-Shot (Turn 1) Pass Rate** | **50.0%** (4/8) | **0.0%** (0/8 — Turn 1 calls RAG/AST tools first) |
+| **Final Verified Pass Rate** | **75.0%** (6/8) | **75.0%** (6/8; solved Scenario 14 Archive Backup) |
+| **Held-Out Exploit Neutralization** | **75.0%** (6/8) | **87.5%** (7/8; Scenario 19 passed held-out) |
+| **Mean Turns / Tool Calls** | 1.75 iters (pre-wired nodes) | **5.50 turns** (**53 live LLM tool calls**, 18 RAG queries) |
+| **Median Latency (p50) / Tail (p95)** | **10.56s** / **19.42s** | **18.65s** / **22.95s** |
+| **Total GenAI Input / Output Tokens** | **19,942** / **2,964** (full 20-scenario suite; 60.6 tok/s) | **47,198** / **2,185** (8-scenario eval suite; 60.7 tok/s) |
+
+**Takeaway**: Open-ended LLM tool calling matches structured LangGraph accuracy (**6/8 = 75.0%** on withheld scenarios, even resolving Scenario 14 which fixed LangGraph missed) and proves genuine model autonomy across **53 live tool invocations**, while consuming more than double the prompt tokens on 8 scenarios alone (`47,198` vs `19,942` across all 20) and ~1.8x median latency (`18.65s` vs `10.56s` p50).

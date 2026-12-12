@@ -29,22 +29,16 @@ class CWEVectorStore:
             metadata={"description": "CWE security remediation guidelines and patch patterns"}
         )
         
-        # Check if already populated
-        existing_count = collection.count()
-        if existing_count < len(CWE_KNOWLEDGE_DOCS):
-            logger.info(f"Seeding ChromaDB CWE vector store ({len(CWE_KNOWLEDGE_DOCS)} documents)...")
-            ids = [doc["id"] for doc in CWE_KNOWLEDGE_DOCS]
-            documents = [f"{doc['title']}\n\n{doc['text']}" for doc in CWE_KNOWLEDGE_DOCS]
-            metadatas = [doc["metadata"] for doc in CWE_KNOWLEDGE_DOCS]
-            
-            # Upsert into collection
-            collection.upsert(
-                ids=ids,
-                documents=documents,
-                metadatas=metadatas
-            )
-            logger.info("ChromaDB vector indexing complete.")
-            
+        # Always upsert curated knowledge docs so updates take effect cleanly
+        logger.debug(f"Syncing ChromaDB CWE vector store ({len(CWE_KNOWLEDGE_DOCS)} documents)...")
+        ids = [doc["id"] for doc in CWE_KNOWLEDGE_DOCS]
+        documents = [f"{doc['title']}\n\n{doc['text']}" for doc in CWE_KNOWLEDGE_DOCS]
+        metadatas = [doc["metadata"] for doc in CWE_KNOWLEDGE_DOCS]
+        collection.upsert(
+            ids=ids,
+            documents=documents,
+            metadatas=metadatas
+        )
         return collection
 
     def query_guidance(
@@ -102,7 +96,7 @@ class CWEVectorStore:
         return items
 
     def format_guidance_for_prompt(self, items: List[Dict[str, Any]]) -> str:
-        """Formats retrieved vector RAG items into a clean markdown block for LLM prompt context."""
+        """Formats retrieved vector RAG items into a clean block for LLM prompt context."""
         if not items:
             return ""
 
@@ -110,9 +104,7 @@ class CWEVectorStore:
         for i, item in enumerate(items, 1):
             meta = item.get("metadata", {})
             cwe = meta.get("cwe_id", "Unknown CWE")
-            driver = meta.get("driver", "General")
             doc = item.get("document", "").strip()
-            score = item.get("relevance_score", 0.0)
-            blocks.append(f"### [RAG Guidance #{i} | {cwe} ({driver}) | Relevance: {score:.2f}]\n{doc}")
+            blocks.append(f"[RAG Guidance ({cwe})]\n{doc}")
 
         return "\n\n".join(blocks)

@@ -11,6 +11,7 @@ class AgentState(BaseModel):
     max_iterations: int = 3
     applied_diffs: List[str] = Field(default_factory=list)
     last_test_error: Optional[str] = None
+    last_patch_error: Optional[str] = None
     status: str = "IDLE"
     logs: List[str] = Field(default_factory=list)
 

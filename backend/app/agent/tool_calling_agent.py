@@ -6,6 +6,7 @@ via standard OpenAI/Ollama function-calling schemas.
 """
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
@@ -188,6 +189,24 @@ class ToolCallingAgent:
         tracer.record_tool_span(name, args, result)
         return result
 
+    def _parse_text_tool_calls(self, content: str) -> List[Dict[str, Any]]:
+        """Parses raw JSON or <tool_call> blocks when local SLM templates emit tool calls in content."""
+        if not content:
+            return []
+        cleaned = re.sub(r"</?tool_call>", "", content).strip()
+        # Strip optional markdown fences
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned).strip()
+        calls: List[Dict[str, Any]] = []
+        for candidate in [cleaned] + re.findall(r"\{[\s\S]*?\}(?=\s*(?:\{|$))", cleaned):
+            try:
+                obj = json.loads(candidate)
+                if isinstance(obj, dict) and "name" in obj:
+                    calls.append({"function": {"name": obj["name"], "arguments": obj.get("arguments", {})}})
+                    break
+            except Exception:
+                continue
+        return calls
+
     def run_autonomous_audit(
         self,
         repo_path: Path | str,
@@ -237,7 +256,7 @@ Investigate the context using your tools, apply a verified patch, run tests, and
                                 "messages": messages,
                                 "tools": TOOL_DEFINITIONS,
                                 "stream": False,
-                                "options": {"temperature": 0.0}
+                                "options": {"temperature": 0.0, "num_predict": 512}
                             }
                         )
                         
@@ -264,10 +283,16 @@ Investigate the context using your tools, apply a verified patch, run tests, and
                             
                             tool_calls = assistant_msg.get("tool_calls", [])
                             if not tool_calls:
-                                # Model responded with text without tool call; conclude or prompt
-                                logger.info("Model replied with text conclusion.")
-                                final_status = "RESOLVED"
-                                break
+                                tool_calls = self._parse_text_tool_calls(assistant_msg.get("content", ""))
+
+                            if not tool_calls:
+                                # Nudge model to invoke tools instead of quitting early with plain text
+                                logger.info("Model replied with plain text; prompting tool execution.")
+                                messages.append({
+                                    "role": "user",
+                                    "content": "Respond with a valid JSON tool call (name and arguments) to inspect context, apply_code_patch, run_sandbox_tests, or conclude_audit."
+                                })
+                                continue
 
                             for tc in tool_calls:
                                 fn = tc.get("function", {})

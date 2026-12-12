@@ -32,3 +32,12 @@ def test_tool_calling_agent_local_execution():
     # Test tool 3: Sandbox
     test_out = agent.execute_tool("run_sandbox_tests", {"repo_path": str(repo)}, repo)
     assert "passed" in test_out
+
+
+def test_parse_text_tool_calls():
+    agent = ToolCallingAgent()
+    raw = '{"name": "retrieve_cwe_mitigation", "arguments": {"cwe_id": "CWE-89", "query": "SQLi"}}'
+    parsed = agent._parse_text_tool_calls(raw)
+    assert len(parsed) == 1
+    assert parsed[0]["function"]["name"] == "retrieve_cwe_mitigation"
+    assert parsed[0]["function"]["arguments"]["cwe_id"] == "CWE-89"

@@ -1,4 +1,5 @@
 """Sandbox Patch Engine for applying, validating, and rolling back code patches."""
+import ast
 import difflib
 import logging
 import re
@@ -112,6 +113,15 @@ class PatchEngine:
         new_content = content_norm.replace(target_norm, replacement_norm, 1)
         if self.enable_import_injection:
             new_content = self._inject_missing_imports(new_content, replacement_norm)
+
+        # Pre-sandbox AST syntax guardrail for Python files
+        if p.suffix.lower() == ".py":
+            try:
+                ast.parse(new_content)
+            except SyntaxError as e:
+                self.rollback_file(p)
+                return False, f"SyntaxError in generated patch (line {e.lineno}): {e.msg}"
+
         p.write_text(new_content, encoding="utf-8")
 
         diff = self.generate_diff(content_norm, new_content, filename=p.name)
